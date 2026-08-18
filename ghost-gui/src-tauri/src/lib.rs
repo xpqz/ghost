@@ -1,6 +1,6 @@
 use ghost_lib::{
-    audit_traced, has_footnotes, has_images, has_links, AuditResult, BrokenImage, BrokenLink,
-    HelpRef, TraceOptions,
+    audit_traced, has_footnotes, has_images, has_links, AuditResult, BrokenAnchor, BrokenImage,
+    BrokenLink, HelpRef, TraceOptions,
 };
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ pub struct AuditOptions {
     pub ghost: bool,
     pub help_missing: bool,
     pub broken_links: bool,
+    #[serde(default)]
+    pub broken_anchors: bool,
     pub missing_images: bool,
     pub orphan_images: bool,
     pub footnotes: bool,
@@ -47,6 +49,7 @@ pub struct AuditItems {
     pub ghost: Vec<String>,
     pub help_missing: Vec<String>,
     pub broken_links: Vec<BrokenLinkItem>,
+    pub broken_anchors: Vec<BrokenAnchorItem>,
     pub missing_images: Vec<BrokenImageItem>,
     pub orphan_images: Vec<String>,
     pub footnotes: Vec<String>,
@@ -60,6 +63,15 @@ pub struct BrokenLinkItem {
     pub link: String,
     /// HELP_URL(...) entries in help_urls.h that reference `from` (empty if not a
     /// help-URL page). Carries the verbatim source text and line number for the report.
+    pub help_refs: Vec<HelpRef>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BrokenAnchorItem {
+    pub from: String,
+    pub link: String,
+    /// The fragment the page the link reaches does not define.
+    pub fragment: String,
     pub help_refs: Vec<HelpRef>,
 }
 
@@ -142,6 +154,7 @@ pub struct AuditCounts {
     pub ghost: usize,
     pub help_missing: usize,
     pub broken_links: usize,
+    pub broken_anchors: usize,
     pub missing_images: usize,
     pub orphan_images: usize,
     pub footnotes: usize,
@@ -204,6 +217,11 @@ fn format_result(
         .iter()
         .filter(|bl| !is_excluded(&bl.from, monorepo_root, &excluded))
         .collect();
+    let broken_anchors: Vec<&BrokenAnchor> = result
+        .broken_anchors
+        .iter()
+        .filter(|ba| !is_excluded(&ba.from, monorepo_root, &excluded))
+        .collect();
     let missing_images: Vec<&BrokenImage> = result
         .missing_images
         .iter()
@@ -235,6 +253,7 @@ fn format_result(
         && !options.ghost
         && !options.help_missing
         && !options.broken_links
+        && !options.broken_anchors
         && !options.missing_images
         && !options.orphan_images
         && !options.footnotes
@@ -245,6 +264,7 @@ fn format_result(
     let show_ghost = show_all || options.ghost;
     let show_help_missing = show_all || options.help_missing;
     let show_broken_links = show_all || options.broken_links;
+    let show_broken_anchors = show_all || options.broken_anchors;
     let show_missing_images = show_all || options.missing_images;
     let show_orphan_images = show_all || options.orphan_images;
     let show_footnotes = options.footnotes;
@@ -293,6 +313,17 @@ fn format_result(
             &mut output,
             "Broken links",
             &broken_links,
+            options.summary,
+            monorepo_root,
+        );
+    }
+
+    if show_broken_anchors {
+        counts.broken_anchors = broken_anchors.len();
+        format_broken_anchors_section(
+            &mut output,
+            "Broken anchors",
+            &broken_anchors,
             options.summary,
             monorepo_root,
         );
@@ -357,6 +388,7 @@ fn format_result(
         + counts.ghost
         + counts.help_missing
         + counts.broken_links
+        + counts.broken_anchors
         + counts.missing_images
         + counts.orphan_images;
 
@@ -395,6 +427,18 @@ fn format_result(
                 from: relative_path(&bl.from, monorepo_root),
                 link: bl.link.clone(),
                 help_refs: bl.help_refs.clone(),
+            })
+            .collect();
+    }
+
+    if show_broken_anchors {
+        items.broken_anchors = broken_anchors
+            .iter()
+            .map(|ba| BrokenAnchorItem {
+                from: relative_path(&ba.from, monorepo_root),
+                link: ba.link.clone(),
+                fragment: ba.fragment.clone(),
+                help_refs: ba.help_refs.clone(),
             })
             .collect();
     }
@@ -476,22 +520,52 @@ fn format_broken_links_section(
             output.push_str("  (none)\n");
         } else {
             for bl in items {
-                // Help-URL-sourced pages show the actual HELP_URL(...) line(s) in place of
-                // the page path so the entry can be found directly in help_urls.h.
-                if bl.help_refs.is_empty() {
-                    output.push_str(&format!(
-                        "  {} -> {}\n",
-                        relative_path(&bl.from, monorepo_root),
-                        bl.link
-                    ));
+                output.push_str(&format!(
+                    "  {} -> {}\n",
+                    help_source_label(&bl.from, &bl.help_refs, monorepo_root),
+                    bl.link
+                ));
+            }
+        }
+    }
+}
+
+/// `[H]` marks a page that only help_urls.h reaches — it is not in the nav. The page is
+/// what needs editing, so name it rather than the HELP_URL(...) entry that pulled it in.
+fn help_source_label(from: &Path, help_refs: &[HelpRef], monorepo_root: Option<&Path>) -> String {
+    let path = relative_path(from, monorepo_root);
+    if help_refs.is_empty() {
+        path
+    } else {
+        format!("[H] {path}")
+    }
+}
+
+fn format_broken_anchors_section(
+    output: &mut String,
+    title: &str,
+    items: &[&BrokenAnchor],
+    summary: bool,
+    monorepo_root: Option<&Path>,
+) {
+    if summary {
+        output.push_str(&format!("{}: {}\n", title, items.len()));
+    } else {
+        output.push_str(&format!("\n{}:\n", title));
+        if items.is_empty() {
+            output.push_str("  (none)\n");
+        } else {
+            for ba in items {
+                let source = help_source_label(&ba.from, &ba.help_refs, monorepo_root);
+                // The missing fragment is usually visible in the link itself; spell it
+                // out only when it isn't, as for a build-generated footnote backlink.
+                if ba.link.ends_with(&format!("#{}", ba.fragment)) {
+                    output.push_str(&format!("  {} -> {}\n", source, ba.link));
                 } else {
-                    let refs = bl
-                        .help_refs
-                        .iter()
-                        .map(|r| r.text.clone())
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    output.push_str(&format!("  [H] {} -> {}\n", refs, bl.link));
+                    output.push_str(&format!(
+                        "  {} -> {} (no #{})\n",
+                        source, ba.link, ba.fragment
+                    ));
                 }
             }
         }

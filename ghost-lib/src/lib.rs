@@ -7,6 +7,7 @@ use std::error::Error;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use walkdir::WalkDir;
 
 /// Normalize a path by resolving `.` and `..` components without requiring filesystem access.
@@ -43,6 +44,29 @@ pub struct MkDocsConfig {
     /// at the slug of its `site_name` (not its directory name), so this drives the URL.
     #[serde(default)]
     pub site_name: Option<String>,
+    /// `extra:` values, which mkdocs-macros substitutes into page text as `{{ name }}`.
+    /// Needed to derive heading anchors, since a macro in a heading changes its slug.
+    #[serde(default)]
+    pub extra: HashMap<String, serde_yaml::Value>,
+}
+
+/// The `{{ name }}` substitutions mkdocs-macros makes, reduced to the plain text each
+/// contributes. Only the root `mkdocs.yml` matters: the monorepo plugin builds one site
+/// from it, taking just `nav` (and `site_name`) from each subsite.
+pub fn build_macros(config: &MkDocsConfig) -> HashMap<String, String> {
+    config
+        .extra
+        .iter()
+        .filter_map(|(name, value)| {
+            let text = match value {
+                serde_yaml::Value::String(s) => s.clone(),
+                serde_yaml::Value::Number(n) => n.to_string(),
+                serde_yaml::Value::Bool(b) => b.to_string(),
+                _ => return None,
+            };
+            Some((name.clone(), heading_text(&text, &HashMap::new())))
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +83,7 @@ pub struct AuditResult {
     pub ghost: Vec<PathBuf>,
     pub help_missing: Vec<PathBuf>,
     pub broken_links: Vec<BrokenLink>,
+    pub broken_anchors: Vec<BrokenAnchor>,
     pub missing_images: Vec<BrokenImage>,
     pub orphan_images: Vec<PathBuf>,
     pub pages_with_footnotes: Vec<PathBuf>,
@@ -79,6 +104,22 @@ pub struct HelpRef {
     pub line: usize,
     /// The `HELP_URL(...)` source text, shown verbatim in the report.
     pub text: String,
+}
+
+/// A link that reaches a real page but names a `#fragment` the page does not define, so
+/// the page loads without scrolling anywhere.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BrokenAnchor {
+    pub from: PathBuf,
+    /// What to look for in the source: the link as authored, or — where the dangling
+    /// fragment is one the *build* generates — the footnote definition responsible.
+    pub link: String,
+    /// The page the link lands on.
+    pub target: PathBuf,
+    /// The fragment that page does not offer.
+    pub fragment: String,
+    /// The `HELP_URL(...)` entries that pull in the `from` page, as for `BrokenLink`.
+    pub help_refs: Vec<HelpRef>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -198,6 +239,7 @@ pub fn audit_traced(
     let mut ghost = orphans(&pages, &files); // markdown files in the file system not referenced by nav
 
     let mounts = build_subsite_mounts(&config.nav, parent);
+    let macros = build_macros(&config);
 
     // Each HELP_URL entry maps a page to the line it is defined on in help_urls.h.
     // Group by page so a broken link on a help-referenced page can cite every line that
@@ -228,6 +270,14 @@ pub fn audit_traced(
         .collect();
     let mut all_referenced: HashSet<PathBuf> = help_files.iter().cloned().collect();
     let mut all_broken_links: Vec<BrokenLink> = Vec::new();
+    let mut all_broken_anchors: Vec<BrokenAnchor> = Vec::new();
+    let mut site = SiteModel {
+        monorepo_root: parent,
+        files_set: &files_set,
+        mounts: &mounts,
+        macros: &macros,
+        anchors: HashMap::new(),
+    };
 
     while !to_scan.is_empty() {
         // `scanned.insert` returns false for a path already present, so this both marks
@@ -244,16 +294,14 @@ pub fn audit_traced(
             break;
         }
 
-        let (referenced, broken_links) = analyse_links(
-            &file_contents,
-            &files_set,
-            parent,
-            &help_refs,
-            &mounts,
-            &mut tracer,
-        )?;
+        let LinkFindings {
+            referenced,
+            broken_links,
+            broken_anchors,
+        } = analyse_links(&file_contents, &mut site, &help_refs, &mut tracer)?;
 
         all_broken_links.extend(broken_links);
+        all_broken_anchors.extend(broken_anchors);
 
         // Find newly discovered files to scan
         to_scan = referenced
@@ -380,6 +428,7 @@ pub fn audit_traced(
             ghost,
             help_missing,
             broken_links: all_broken_links,
+            broken_anchors: all_broken_anchors,
             missing_images,
             orphan_images,
             pages_with_footnotes,
@@ -575,15 +624,243 @@ fn inline_link_targets(markdown: &str) -> Vec<String> {
         .collect()
 }
 
-/// Blank out fenced code blocks and inline code spans, keeping the line structure so the
-/// result still lines up with the source. Anything inside code is content, not a link.
-fn blank_code(markdown: &str) -> String {
-    let raw: Vec<&str> = markdown.split_inclusive('\n').collect();
-    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+/// Slugify a heading's text the way Python-Markdown's `toc` extension does by default:
+/// drop everything non-ASCII, then everything that is not a word character, whitespace or
+/// `-`, lower-case what remains, and collapse runs of whitespace and `-` into one `-`.
+///
+/// Python-Markdown NFKD-folds first, so `žlutý` would give `zluty` where this gives `zlut`.
+/// No heading in these docs carries an accented letter — only APL glyphs, which have no
+/// ASCII form and are dropped either way — so that fold is not reproduced here.
+fn anchor_slug(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter(|c| {
+            c.is_ascii()
+                && (c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || c.is_whitespace())
+        })
+        .collect();
+
+    let mut slug = String::with_capacity(kept.len());
+    let mut in_separator = false;
+    for c in kept.trim().chars() {
+        if c == '-' || c.is_whitespace() {
+            if !in_separator {
+                slug.push('-');
+            }
+            in_separator = true;
+        } else {
+            slug.push(c.to_ascii_lowercase());
+            in_separator = false;
+        }
+    }
+    slug
+}
+
+/// Make `id` unique among `used`, exactly as the `toc` extension does: append `_1`, and
+/// keep incrementing that counter until the result is free. An empty id becomes `_1`.
+fn unique_id(id: &str, used: &mut HashSet<String>) -> String {
+    let mut candidate = id.to_string();
+    while candidate.is_empty() || used.contains(&candidate) {
+        candidate = match candidate
+            .rsplit_once('_')
+            .and_then(|(head, n)| n.parse::<u32>().ok().map(|n| format!("{head}_{}", n + 1)))
+        {
+            Some(next) => next,
+            None => format!("{candidate}_1"),
+        };
+    }
+    used.insert(candidate.clone());
+    candidate
+}
+
+/// The plain text a heading contributes to its slug: macros substituted, numeric character
+/// references and footnote references dropped, links reduced to their text, images and HTML
+/// tags contributing nothing.
+///
+/// Named entities are deliberately left in place, because the renderer slugifies their
+/// letters: the heading ``# Less Than `R←X&lt;Y` `` really does yield `…-rxlty`.
+fn heading_text(text: &str, macros: &HashMap<String, String>) -> String {
+    static MACRO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\{([^}]*)\}\}").unwrap());
+    static NUMERIC_REF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"&#(?:[0-9]+|[xX][0-9a-fA-F]+);").unwrap());
+    static FOOTNOTE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\^[^\]]*\]").unwrap());
+    static IMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\([^)]*\)").unwrap());
+    static INLINE_LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
+    static REFERENCE_LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\[[^\]]*\]").unwrap());
+    static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+
+    let text = MACRO.replace_all(text, |caps: &regex::Captures| {
+        macros.get(caps[1].trim()).cloned().unwrap_or_default()
+    });
+    let text = NUMERIC_REF.replace_all(&text, "");
+    let text = FOOTNOTE_REF.replace_all(&text, "");
+    let text = IMAGE.replace_all(&text, "");
+    let text = INLINE_LINK.replace_all(&text, "$1");
+    let text = REFERENCE_LINK.replace_all(&text, "$1");
+    HTML_TAG.replace_all(&text, "").into_owned()
+}
+
+/// Split a trailing `{ … }` attr-list block off a line, returning the line without it and
+/// the `#id`s the block declares.
+fn split_attr_block(line: &str) -> (&str, Vec<String>) {
+    static ATTR_BLOCK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{:?\s*([^}\n]*)\}\s*$").unwrap());
+    static ATTR_ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"#([A-Za-z0-9_\-:.]+)").unwrap());
+
+    match ATTR_BLOCK.captures(line) {
+        Some(caps) => {
+            let ids = ATTR_ID
+                .captures_iter(&caps[1])
+                .map(|c| c[1].to_string())
+                .collect();
+            (&line[..caps.get(0).map_or(line.len(), |m| m.start())], ids)
+        }
+        None => (line, Vec::new()),
+    }
+}
+
+/// Every anchor id a page offers, derived the way the build generates them.
+///
+/// Validated against Python-Markdown's own output for all 2063 pages of the Dyalog docs.
+/// The sources are: heading slugs (uniquified, or overridden by an `attr_list` `#id`),
+/// `attr_list` ids on any other block — which is how table captions are labelled — HTML
+/// `id=`/`name=` attributes, footnote anchors, and the `caption` plugin's `_table-N` /
+/// `_figure-N` counters.
+fn page_anchors(markdown: &str, macros: &HashMap<String, String>) -> HashSet<String> {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6}\s+(.*)$").unwrap());
+    static FOOTNOTE_DEF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\[\^([^\]]+)\]:").unwrap());
+    static FOOTNOTE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\^([^\]]+)\]").unwrap());
+    static IMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\(").unwrap());
+    static HTML_ANCHOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\s(?:id|name)\s*=\s*["']([^"']+)["']"#).unwrap());
+
+    let mut anchors = HashSet::new();
+    let mut heading_ids = HashSet::new();
+    let mut tables = 0;
+    let mut figures = 0;
+    let mut footnote_defs: Vec<String> = Vec::new();
+    let mut footnote_refs: HashMap<String, usize> = HashMap::new();
+
+    for (line, in_code) in markdown.lines().zip(fence_mask(markdown)) {
+        if in_code {
+            continue;
+        }
+        if let Some(caps) = HEADING.captures(line) {
+            let (body, ids) = split_attr_block(&caps[1]);
+            let id = match ids.first() {
+                Some(explicit) => explicit.clone(),
+                None => anchor_slug(&heading_text(body, macros)),
+            };
+            anchors.insert(unique_id(&id, &mut heading_ids));
+            continue;
+        }
+        // An attr-list block on any other kind of block, e.g. `Table: Foo { #foo }`.
+        anchors.extend(split_attr_block(line).1);
+
+        if let Some(caps) = FOOTNOTE_DEF.captures(line) {
+            let label = caps[1].to_string();
+            if !footnote_defs.contains(&label) {
+                footnote_defs.push(label);
+            }
+            continue;
+        }
+        for caps in FOOTNOTE_REF.captures_iter(line) {
+            *footnote_refs.entry(caps[1].to_string()).or_default() += 1;
+        }
+
+        // The `caption` plugin numbers each captioned table and each top-level paragraph
+        // holding an image. Only top-level blocks count, so skip indented and quoted lines.
+        if !line.starts_with([' ', '\t', '>', '|']) {
+            if line.starts_with("Table: ") {
+                tables += 1;
+            } else if IMAGE.is_match(line) {
+                figures += 1;
+            }
+        }
+    }
+
+    // A table or figure whose caption carries an explicit `#id` uses that instead of the
+    // generated counter, and the counters themselves depend on plugin ordering, so generate
+    // the full range: an anchor wrongly believed absent would be reported as broken, which
+    // is the one outcome worth ruling out.
+    anchors.extend((1..=tables).map(|n| format!("_table-{n}")));
+    anchors.extend((1..=figures).map(|n| format!("_figure-{n}")));
+
+    // HTML anchors are scanned across the whole file, code blocks included: a tag can span
+    // lines or sit inside an indented HTML block, and missing one would report a live
+    // anchor as broken.
+    for caps in HTML_ANCHOR.captures_iter(markdown) {
+        anchors.insert(caps[1].to_string());
+    }
+
+    // Footnotes are numbered in the order they are defined. The first reference to one gets
+    // `fnref:N` and later ones `fnref2:N`, `fnref3:N`, … — so a footnote that is defined but
+    // never referenced leaves the `↩` backlink in its rendered entry pointing at nothing.
+    for (index, label) in footnote_defs.iter().enumerate() {
+        let n = index + 1;
+        anchors.insert(format!("fn:{n}"));
+        for k in 1..=footnote_refs.get(label).copied().unwrap_or(0) {
+            anchors.insert(if k == 1 {
+                format!("fnref:{n}")
+            } else {
+                format!("fnref{k}:{n}")
+            });
+        }
+    }
+
+    anchors
+}
+
+/// Footnotes that are defined but never referenced. Each one renders with a `↩` backlink to
+/// a `#fnref:N` that nothing else on the page defines, so the anchor dangles even though no
+/// author ever wrote a link to it.
+fn unreferenced_footnotes(markdown: &str) -> Vec<(String, String)> {
+    static FOOTNOTE_DEF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\[\^([^\]]+)\]:").unwrap());
+    static FOOTNOTE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\^([^\]]+)\]").unwrap());
+
+    let mut defs: Vec<String> = Vec::new();
+    let mut refs: HashSet<String> = HashSet::new();
+    for (line, in_code) in markdown.lines().zip(fence_mask(markdown)) {
+        if in_code {
+            continue;
+        }
+        if let Some(caps) = FOOTNOTE_DEF.captures(line) {
+            let label = caps[1].to_string();
+            if !defs.contains(&label) {
+                defs.push(label);
+            }
+            continue;
+        }
+        for caps in FOOTNOTE_REF.captures_iter(line) {
+            refs.insert(caps[1].to_string());
+        }
+    }
+
+    defs.iter()
+        .enumerate()
+        .filter(|(_, label)| !refs.contains(*label))
+        .map(|(index, label)| (format!("[^{label}]"), format!("fnref:{}", index + 1)))
+        .collect()
+}
+
+/// Which lines of `markdown` sit inside a fenced code block.
+///
+/// A fence still open at end of file was more likely a misread line than a real code block:
+/// these docs contain fences opened mid-line, whose *closing* fence is then the first one to
+/// appear at the start of a line. Rather than let that swallow everything after it, the
+/// unterminated opener is treated as ordinary text.
+fn fence_mask(markdown: &str) -> Vec<bool> {
+    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let mut in_code = vec![false; lines.len()];
     // Fence character, its length, and the line it opened on.
     let mut fence: Option<(char, usize, usize)> = None;
 
-    for (n, line) in raw.iter().enumerate() {
+    for (n, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
         let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
@@ -593,30 +870,39 @@ fn blank_code(markdown: &str) -> String {
             // A closing fence uses the same character, is at least as long, and carries
             // nothing else on the line.
             Some((open, len, _)) => {
-                out.push(blank_line(line));
+                in_code[n] = true;
                 if marker == Some(open) && run >= len && trimmed[run..].trim().is_empty() {
                     fence = None;
                 }
             }
             None if indent <= 3 && run >= 3 => {
                 fence = marker.map(|m| (m, run, n));
-                out.push(blank_line(line));
+                in_code[n] = true;
             }
-            None => out.push(blank_code_spans(line)),
+            None => {}
         }
     }
-
-    // A fence still open at end of file was more likely a misread line than a real code
-    // block: these docs contain fences opened mid-line, whose *closing* fence is then the
-    // first one to appear at the start of a line. Rather than let that swallow everything
-    // after it, treat the unterminated opener as ordinary text.
     if let Some((_, _, from)) = fence {
-        for (n, line) in raw.iter().enumerate().skip(from) {
-            out[n] = blank_code_spans(line);
-        }
+        in_code[from..].fill(false);
     }
 
-    out.concat()
+    in_code
+}
+
+/// Blank out fenced code blocks and inline code spans, keeping the line structure so the
+/// result still lines up with the source. Anything inside code is content, not a link.
+fn blank_code(markdown: &str) -> String {
+    markdown
+        .split_inclusive('\n')
+        .zip(fence_mask(markdown))
+        .map(|(line, in_code)| {
+            if in_code {
+                blank_line(line)
+            } else {
+                blank_code_spans(line)
+            }
+        })
+        .collect()
 }
 
 /// Every character of `line` replaced with a space, keeping the line ending.
@@ -912,6 +1198,18 @@ fn path_within_this_site(link: &str) -> Option<&str> {
     (!path.contains("://") && !path.starts_with("mailto:")).then_some(path)
 }
 
+/// The `#fragment` a link names, if any.
+fn link_fragment(link: &str) -> Option<&str> {
+    link.split_once('#')
+        .map(|(_, fragment)| fragment)
+        .filter(|fragment| !fragment.is_empty())
+}
+
+/// Is this link just a `#fragment`, pointing into the page it is written on?
+fn is_same_page_fragment(link: &str) -> bool {
+    strip_fragment(link).is_empty() && link_fragment(link).is_some()
+}
+
 /// A `docs` path segment is always an authoring fault, never a link that merely happens to
 /// be broken. Each subsite's `docs/` directory is its content *root*: the monorepo plugin
 /// mounts what is inside it at `<mount>/`, so `docs` cannot appear in any URL the site
@@ -1197,6 +1495,40 @@ fn slugify(s: &str) -> String {
     slug.trim_matches('-').to_ascii_lowercase()
 }
 
+/// The site link analysis works against, plus the anchor cache it fills as it goes.
+struct SiteModel<'a> {
+    monorepo_root: &'a Path,
+    files_set: &'a HashSet<PathBuf>,
+    mounts: &'a SubsiteMounts,
+    /// `{{ name }}` substitutions, needed to derive heading anchors.
+    macros: &'a HashMap<String, String>,
+    /// Anchor ids per page, derived on first use — most pages are linked to many times.
+    anchors: HashMap<PathBuf, HashSet<String>>,
+}
+
+impl SiteModel<'_> {
+    /// Whether `page` fails to offer `fragment`. A page that cannot be read is not judged.
+    fn missing_anchor(&mut self, page: &Path, fragment: &str) -> bool {
+        if !self.anchors.contains_key(page) {
+            let Ok(content) = fs::read_to_string(page) else {
+                return false;
+            };
+            self.anchors
+                .insert(page.to_path_buf(), page_anchors(&content, self.macros));
+        }
+        self.anchors
+            .get(page)
+            .is_some_and(|anchors| !anchors.contains(fragment))
+    }
+}
+
+/// What analysing one batch of pages turned up.
+struct LinkFindings {
+    referenced: HashSet<PathBuf>,
+    broken_links: Vec<BrokenLink>,
+    broken_anchors: Vec<BrokenAnchor>,
+}
+
 /// Check every link on every scanned page, and collect the pages they reach.
 ///
 /// Each link gets exactly the test MkDocs applies: it is valid if MkDocs rewrites it
@@ -1206,18 +1538,18 @@ fn slugify(s: &str) -> String {
 /// rule is broken on the site, and used to be accepted silently.
 fn analyse_links(
     files: &[(PathBuf, String)],
-    files_set: &HashSet<PathBuf>,
-    mkdocs_dir: &Path,
+    site: &mut SiteModel,
     help_refs: &HashMap<PathBuf, Vec<HelpRef>>,
-    mounts: &SubsiteMounts,
     tracer: &mut Tracer,
-) -> io::Result<(HashSet<PathBuf>, Vec<BrokenLink>)> {
+) -> io::Result<LinkFindings> {
     let mut referenced = HashSet::new();
     let mut broken_links = Vec::new();
+    let mut broken_anchors = Vec::new();
+    let (monorepo_root, mounts, files_set) = (site.monorepo_root, site.mounts, site.files_set);
 
     // Render a resolved target relative to the monorepo root (forward slashes) for
     // readable, portable trace output.
-    let rel = |p: &Path| -> String { fwd_rel(p, mkdocs_dir) };
+    let rel = |p: &Path| -> String { fwd_rel(p, monorepo_root) };
 
     for (src, content) in files {
         let src_help_refs = help_refs.get(src).cloned().unwrap_or_default();
@@ -1233,12 +1565,13 @@ fn analyse_links(
             })
             .filter(|(raw, normalised)| {
                 normalised.is_some()
+                    || is_same_page_fragment(raw)
                     || path_within_this_site(raw).is_some_and(link_has_docs_segment)
             })
             .collect();
         let tracing = tracer.traces(src);
 
-        let Some(page) = merged_page(src, mkdocs_dir, mounts) else {
+        let Some(page) = merged_page(src, monorepo_root, mounts) else {
             if tracing {
                 tracer.record(
                     src,
@@ -1278,62 +1611,127 @@ fn analyse_links(
                 continue;
             }
 
-            let Some(Link { target: link }) = normalised else {
-                continue;
-            };
-
-            // Filenames are mandated lower-case: a mixed-case link is broken on the
-            // case-sensitive production server even if it resolves on a case-insensitive
-            // developer filesystem.
-            if link_has_mixed_case(&link) {
+            // Where the link lands, and whether landing there counts as referencing the
+            // page: a fragment-only link points at the page it is written on, which says
+            // nothing about that page being reachable from anywhere else.
+            let (landed, is_reference) = if is_same_page_fragment(&raw) {
                 if tracing {
-                    tracer.record(src, "  mixed-case → BROKEN (lower-case is mandated)");
+                    tracer.record(src, "  fragment into this same page");
                 }
-                broken_links.push(BrokenLink {
-                    from: src.clone(),
-                    link: link.clone(),
-                    help_refs: src_help_refs.clone(),
-                });
-                continue;
-            }
-
-            match mkdocs_rewrite(&page, &link, mkdocs_dir, mounts, files_set) {
-                Rewrite::Rewritten(target) => {
-                    if tracing {
-                        tracer.record(src, format!("  MkDocs rewrites it → {}", rel(&target)));
-                    }
-                    referenced.insert(target);
+                (src.clone(), false)
+            } else {
+                let Some(Link { target: link }) = normalised else {
                     continue;
-                }
-                Rewrite::Verbatim(why) => {
-                    if tracing {
-                        tracer.record(src, format!("  href left verbatim: {why}"));
-                    }
-                }
-            }
+                };
 
-            match serve_url(&page, &link, mkdocs_dir, mounts, files_set) {
-                Served::Page(target) => {
+                // Filenames are mandated lower-case: a mixed-case link is broken on the
+                // case-sensitive production server even if it resolves on a case-insensitive
+                // developer filesystem.
+                if link_has_mixed_case(&link) {
                     if tracing {
-                        tracer.record(src, format!("  browser resolves it → {}", rel(&target)));
-                    }
-                    referenced.insert(target);
-                }
-                Served::Missing(why) => {
-                    if tracing {
-                        tracer.record(src, format!("  {why} → BROKEN"));
+                        tracer.record(src, "  mixed-case → BROKEN (lower-case is mandated)");
                     }
                     broken_links.push(BrokenLink {
                         from: src.clone(),
                         link: link.clone(),
                         help_refs: src_help_refs.clone(),
                     });
+                    continue;
+                }
+
+                match mkdocs_rewrite(&page, &link, monorepo_root, mounts, files_set) {
+                    Rewrite::Rewritten(target) => {
+                        if tracing {
+                            tracer.record(src, format!("  MkDocs rewrites it → {}", rel(&target)));
+                        }
+                        (target, true)
+                    }
+                    Rewrite::Verbatim(why) => {
+                        if tracing {
+                            tracer.record(src, format!("  href left verbatim: {why}"));
+                        }
+                        match serve_url(&page, &link, monorepo_root, mounts, files_set) {
+                            Served::Page(target) => {
+                                if tracing {
+                                    tracer.record(
+                                        src,
+                                        format!("  browser resolves it → {}", rel(&target)),
+                                    );
+                                }
+                                (target, true)
+                            }
+                            Served::Missing(why) => {
+                                if tracing {
+                                    tracer.record(src, format!("  {why} → BROKEN"));
+                                }
+                                broken_links.push(BrokenLink {
+                                    from: src.clone(),
+                                    link: link.clone(),
+                                    help_refs: src_help_refs.clone(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
+
+            // The page loads. Does the fragment name anything on it?
+            if let Some(fragment) = link_fragment(&raw) {
+                if site.missing_anchor(&landed, fragment) {
+                    if tracing {
+                        tracer.record(
+                            src,
+                            format!("  no '#{fragment}' on {} → BROKEN ANCHOR", rel(&landed)),
+                        );
+                    }
+                    broken_anchors.push(BrokenAnchor {
+                        from: src.clone(),
+                        link: raw.clone(),
+                        target: landed.clone(),
+                        fragment: fragment.to_string(),
+                        help_refs: src_help_refs.clone(),
+                    });
+                } else if tracing {
+                    tracer.record(
+                        src,
+                        format!("  '#{fragment}' is defined on {}", rel(&landed)),
+                    );
                 }
             }
+
+            if is_reference {
+                referenced.insert(landed);
+            }
+        }
+
+        // A footnote defined but never referenced still renders, and its `↩` backlink points
+        // at a `#fnref:N` that nothing defines. No author wrote that link, but the page
+        // carries a dangling fragment all the same.
+        for (definition, fragment) in unreferenced_footnotes(content) {
+            if tracing {
+                tracer.record(
+                    src,
+                    format!(
+                        "  {definition} is defined but never referenced → BROKEN ANCHOR #{fragment}"
+                    ),
+                );
+            }
+            broken_anchors.push(BrokenAnchor {
+                from: src.clone(),
+                link: definition,
+                target: src.clone(),
+                fragment,
+                help_refs: src_help_refs.clone(),
+            });
         }
     }
 
-    Ok((referenced, broken_links))
+    Ok(LinkFindings {
+        referenced,
+        broken_links,
+        broken_anchors,
+    })
 }
 
 pub fn collect_pages(
@@ -1997,16 +2395,26 @@ nav:
             .map(|p| fs::read_to_string(p).map(|c| (p.clone(), c)))
             .collect::<io::Result<_>>()
             .unwrap();
-        let (_refd, broken_direct) = analyse_links(
+        let mut site = SiteModel {
+            monorepo_root: root,
+            files_set: &files_set,
+            mounts: &SubsiteMounts::default(),
+            macros: &HashMap::new(),
+            anchors: HashMap::new(),
+        };
+        let findings = analyse_links(
             &file_contents,
-            &files_set,
-            root,
+            &mut site,
             &HashMap::new(),
-            &SubsiteMounts::default(),
             &mut Tracer::new(&[]),
         )
         .unwrap();
-        assert_eq!(broken_direct.len(), 1, "{:?}", broken_direct);
+        assert_eq!(
+            findings.broken_links.len(),
+            1,
+            "{:?}",
+            findings.broken_links
+        );
 
         let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
         assert_eq!(result.broken_links.len(), 1, "{:?}", result.broken_links);
@@ -3256,6 +3664,159 @@ nav:
             broken(),
             vec!["../docs-assets/style/"],
             "only the missing page"
+        );
+    }
+    /// The anchor derivation is validated wholesale against Python-Markdown's own output for
+    /// every page of the Dyalog docs; this pins the individual rules that took getting right.
+    #[test]
+    fn test_page_anchors_reproduce_the_rendered_ids() {
+        let macros = HashMap::from([("key".to_string(), String::new())]);
+        let markdown = concat!(
+            "# <span>Datetime</span> `R←X ⎕DT Y`{{key}}\n\n",
+            "## Time Numbers\n\n",
+            "Table: Time numbers { #timenumbers }\n\n",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\n",
+            "## Notes\n\n",
+            "## Notes\n\n",
+            "### Using from C&#35;\n\n",
+            "### Less than `R←X&lt;Y`\n\n",
+            "# INPUT_SIZE\n\n",
+            "<a name=\"legacy\"></a>\n\n",
+            "Text with a footnote[^a] and again[^a].\n\n",
+            "```apl\n## Not A Heading\n```\n\n",
+            "[^a]: Referenced twice.\n",
+            "[^b]: Never referenced.\n",
+        );
+
+        let anchors = page_anchors(markdown, &macros);
+
+        // Non-ASCII characters have no ASCII form and vanish, the `{{key}}` macro
+        // contributes nothing, and `R←X ⎕DT Y` collapses to `rx-dt-y`.
+        assert!(anchors.contains("datetime-rx-dt-y"), "{anchors:?}");
+        assert!(anchors.contains("time-numbers"), "{anchors:?}");
+        // An attr-list id labels the table caption, and the caption is counted too.
+        assert!(anchors.contains("timenumbers"), "{anchors:?}");
+        assert!(anchors.contains("_table-1"), "{anchors:?}");
+        // Repeated headings are uniquified.
+        assert!(anchors.contains("notes"), "{anchors:?}");
+        assert!(anchors.contains("notes_1"), "{anchors:?}");
+        // A numeric character reference contributes nothing...
+        assert!(anchors.contains("using-from-c"), "{anchors:?}");
+        // ...while a named one contributes its letters, oddly enough.
+        assert!(anchors.contains("less-than-rxlty"), "{anchors:?}");
+        // `_` is a word character, so identifiers keep it: this one caught a real bug.
+        assert!(anchors.contains("input_size"), "{anchors:?}");
+        // Anchors written as raw HTML count.
+        assert!(anchors.contains("legacy"), "{anchors:?}");
+        // Footnotes are numbered in definition order, with one backref per reference.
+        assert!(anchors.contains("fn:1"), "{anchors:?}");
+        assert!(anchors.contains("fn:2"), "{anchors:?}");
+        assert!(anchors.contains("fnref:1"), "{anchors:?}");
+        assert!(anchors.contains("fnref2:1"), "{anchors:?}");
+        // `[^b]` is never referenced, so nothing links back to it.
+        assert!(!anchors.contains("fnref:2"), "{anchors:?}");
+        // A heading inside a fence is code, not a heading.
+        assert!(!anchors.contains("not-a-heading"), "{anchors:?}");
+    }
+
+    /// A link can reach the right page and still land nowhere, which is what the external
+    /// audit's "broken anchor fragments" section is about.
+    #[test]
+    fn test_broken_anchor_fragments_reported() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("other.md"), "# Other\n\n## Target\n").unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - Page: page.md\n  - Other: other.md\n",
+        )
+        .unwrap();
+
+        let page = docs.join("page.md");
+        fs::write(
+            &page,
+            concat!(
+                "# Page\n\n## Present\n\n",
+                "[here](#present) and [nowhere](#absent)\n\n",
+                "[there](../other/#target) and [nope](../other/#missing)\n",
+            ),
+        )
+        .unwrap();
+
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+
+        let mut found: Vec<String> = result
+            .broken_anchors
+            .iter()
+            .map(|ba| format!("{} -> #{}", ba.link, ba.fragment))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec!["#absent -> #absent", "../other/#missing -> #missing"],
+            "{:?}",
+            result.broken_anchors
+        );
+
+        // Each finding names the page the link *did* reach, which is where the fragment was
+        // looked for: the same page for `#absent`, the linked one for `../other/#missing`.
+        let targets: HashSet<&Path> = result
+            .broken_anchors
+            .iter()
+            .map(|ba| ba.target.as_path())
+            .collect();
+        assert_eq!(
+            targets,
+            HashSet::from([page.as_path(), docs.join("other.md").as_path()]),
+            "{:?}",
+            result.broken_anchors
+        );
+    }
+
+    /// A footnote defined but never referenced still renders, with a `↩` backlink pointing at
+    /// a `#fnref:N` that nothing defines — a dangling fragment nobody wrote by hand. Two of
+    /// the audit's findings are this.
+    #[test]
+    fn test_unreferenced_footnote_dangles() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+        fs::write(root.join("mkdocs.yml"), "nav:\n  - Page: page.md\n").unwrap();
+
+        let page = docs.join("page.md");
+        fs::write(
+            &page,
+            "# Page\n\nCited[^1] here.\n\n[^1]: Cited.\n[^2]: Never cited.\n",
+        )
+        .unwrap();
+
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert_eq!(
+            result.broken_anchors.len(),
+            1,
+            "{:?}",
+            result.broken_anchors
+        );
+        assert_eq!(result.broken_anchors[0].link, "[^2]");
+        assert_eq!(result.broken_anchors[0].fragment, "fnref:2");
+
+        // Reference it and the backlink has a target.
+        fs::write(
+            &page,
+            "# Page\n\nCited[^1] and[^2] here.\n\n[^1]: Cited.\n[^2]: Now cited.\n",
+        )
+        .unwrap();
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert!(
+            result.broken_anchors.is_empty(),
+            "{:?}",
+            result.broken_anchors
         );
     }
 

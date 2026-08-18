@@ -440,13 +440,6 @@ button {
   margin-right: 0.35rem;
 }
 
-/* The verbatim HELP_URL(...) line shown for help-sourced broken links. */
-.help-url-line {
-  font-family: "SF Mono", Monaco, Consolas, monospace;
-  font-size: 0.72rem;
-  color: #444;
-}
-
 /* Tabs */
 .tabs {
   display: flex;

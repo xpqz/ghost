@@ -1,5 +1,5 @@
 use argh::FromArgs;
-use ghost_lib::{TraceOptions, audit_traced};
+use ghost_lib::{HelpRef, TraceOptions, audit_traced};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -32,6 +32,10 @@ struct Cli {
     #[argh(switch, long = "broken-links")]
     /// show broken internal links in markdown files
     broken_links: bool,
+
+    #[argh(switch, long = "broken-anchors")]
+    /// show links that reach a real page but name a #fragment it doesn't define
+    broken_anchors: bool,
 
     #[argh(switch, long = "missing-images")]
     /// show image references that point to non-existent files
@@ -166,11 +170,24 @@ fn main() -> ExitCode {
         }
     };
 
+    // `[H]` marks a page that only help_urls.h reaches — it is not in the nav. The broken
+    // link is in the page itself, so name the page: the HELP_URL(...) entry that pulled it in
+    // is not what needs editing, and showing that instead reads as if it were.
+    let source_label = |from: &PathBuf, help_refs: &[HelpRef]| -> String {
+        let path = relative_path(from);
+        if help_refs.is_empty() {
+            path
+        } else {
+            format!("[H] {path}")
+        }
+    };
+
     // If no specific flags are set, show all reports
     let show_all = !cli.nav_missing
         && !cli.ghost
         && !cli.help_missing
         && !cli.broken_links
+        && !cli.broken_anchors
         && !cli.missing_images
         && !cli.orphan_images;
 
@@ -178,6 +195,7 @@ fn main() -> ExitCode {
     let show_ghost = show_all || cli.ghost;
     let show_help_missing = show_all || cli.help_missing;
     let show_broken_links = show_all || cli.broken_links;
+    let show_broken_anchors = show_all || cli.broken_anchors;
     let show_missing_images = show_all || cli.missing_images;
     let show_orphan_images = show_all || cli.orphan_images;
 
@@ -199,6 +217,11 @@ fn main() -> ExitCode {
         .broken_links
         .iter()
         .filter(|bl| !is_excluded(&bl.from))
+        .collect();
+    let broken_anchors: Vec<_> = result
+        .broken_anchors
+        .iter()
+        .filter(|ba| !is_excluded(&ba.from))
         .collect();
     let missing_images: Vec<_> = result
         .missing_images
@@ -242,18 +265,22 @@ fn main() -> ExitCode {
         total_issues += broken_links.len();
         if !cli.quiet {
             print_section("Broken links", &broken_links, cli.summary, |bl| {
-                // For help-URL-sourced pages, show the actual HELP_URL(...) line(s) from
-                // help_urls.h in place of the page path so the entry is directly locatable.
-                if bl.help_refs.is_empty() {
-                    format!("{} -> {}", relative_path(&bl.from), bl.link)
+                format!("{} -> {}", source_label(&bl.from, &bl.help_refs), bl.link)
+            });
+        }
+    }
+
+    if show_broken_anchors {
+        total_issues += broken_anchors.len();
+        if !cli.quiet {
+            print_section("Broken anchors", &broken_anchors, cli.summary, |ba| {
+                let source = source_label(&ba.from, &ba.help_refs);
+                // The missing fragment is usually visible in the link itself; spell it out
+                // only when it isn't, as for a footnote whose backlink the build generates.
+                if ba.link.ends_with(&format!("#{}", ba.fragment)) {
+                    format!("{} -> {}", source, ba.link)
                 } else {
-                    let refs = bl
-                        .help_refs
-                        .iter()
-                        .map(|r| r.text.clone())
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    format!("[H] {} -> {}", refs, bl.link)
+                    format!("{} -> {} (no #{})", source, ba.link, ba.fragment)
                 }
             });
         }

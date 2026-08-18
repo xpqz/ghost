@@ -24,6 +24,7 @@ const optNavMissing = document.getElementById('opt-nav-missing');
 const optGhost = document.getElementById('opt-ghost');
 const optHelpMissing = document.getElementById('opt-help-missing');
 const optBrokenLinks = document.getElementById('opt-broken-links');
+const optBrokenAnchors = document.getElementById('opt-broken-anchors');
 const optMissingImages = document.getElementById('opt-missing-images');
 const optOrphanImages = document.getElementById('opt-orphan-images');
 const optFootnotes = document.getElementById('opt-footnotes');
@@ -51,7 +52,7 @@ const searchCaseSensitiveCheck = document.getElementById('search-case-sensitive'
 const searchContextSelect = document.getElementById('search-context');
 
 // Report type checkboxes (not including summary) - audit tab only
-const reportCheckboxes = [optNavMissing, optGhost, optHelpMissing, optBrokenLinks, optMissingImages, optOrphanImages];
+const reportCheckboxes = [optNavMissing, optGhost, optHelpMissing, optBrokenLinks, optBrokenAnchors, optMissingImages, optOrphanImages];
 
 // Checkbox logic: summary and report types are mutually exclusive
 optSummary.addEventListener('change', () => {
@@ -210,6 +211,7 @@ runAuditBtn.addEventListener('click', async () => {
         ghost: optGhost.checked,
         help_missing: optHelpMissing.checked,
         broken_links: optBrokenLinks.checked,
+        broken_anchors: optBrokenAnchors.checked,
         missing_images: optMissingImages.checked,
         orphan_images: optOrphanImages.checked,
         footnotes: optFootnotes.checked,
@@ -266,6 +268,7 @@ function displayCounts(counts) {
     { key: 'ghost', label: 'Ghost Files', checkbox: optGhost },
     { key: 'help_missing', label: 'Help Missing', checkbox: optHelpMissing },
     { key: 'broken_links', label: 'Broken Links', checkbox: optBrokenLinks },
+    { key: 'broken_anchors', label: 'Broken Anchors', checkbox: optBrokenAnchors },
     { key: 'missing_images', label: 'Missing Images', checkbox: optMissingImages },
     { key: 'orphan_images', label: 'Orphan Images', checkbox: optOrphanImages },
   ];
@@ -347,6 +350,11 @@ function displayRichOutput(items, counts, summaryOnly) {
     html += renderBrokenLinksSection('Broken links', items.broken_links, 'broken_links');
   }
 
+  // Broken anchors - the page resolves, the #fragment on it does not
+  if (items.broken_anchors && items.broken_anchors.length > 0) {
+    html += renderBrokenAnchorsSection('Broken anchors', items.broken_anchors, 'broken_anchors');
+  }
+
   // Missing images
   if (items.missing_images && items.missing_images.length > 0) {
     html += renderBrokenImagesSection('Missing images', items.missing_images, 'missing_images');
@@ -413,21 +421,46 @@ async function openInEditor(relativePath) {
   }
 }
 
+// An `H` badge marks a page that only help_urls.h reaches — it is not in the nav. The page
+// itself is what needs editing and stays the clickable link; the HELP_URL(...) entries that
+// pulled it in, and their line numbers, go in the badge's tooltip.
+function helpMarker(helpRefs) {
+  if (!helpRefs || !helpRefs.length) return '';
+  const lines = helpRefs.map(r => r.line).join(', ');
+  const text = helpRefs.map(r => r.text).join(' | ');
+  const tip = `Reached only from help_urls.h line ${lines}: ${text}`;
+  return `<span class="help-url-marker" title="${escapeHtml(tip)}">H</span>`;
+}
+
 function renderBrokenLinksSection(title, links, sectionKey) {
   const listItems = links.map(bl => {
     // For help-URL-sourced pages, show the actual HELP_URL(...) line(s) from help_urls.h
     // in place of the page path so the entry can be located directly.
-    if (bl.help_refs && bl.help_refs.length) {
-      const text = bl.help_refs.map(r => r.text).join(' | ');
-      const lines = bl.help_refs.map(r => r.line).join(', ');
-      return `<li class="issue-item"><span class="help-url-marker" title="help_urls.h line ${lines}">H</span><code class="help-url-line">${escapeHtml(text)}</code><span class="issue-arrow">-></span><span class="issue-target">${escapeHtml(bl.link)}</span></li>`;
-    }
-    return `<li class="issue-item"><a class="file-link" data-path="${escapeHtml(bl.from)}" title="Open in editor">${escapeHtml(bl.from)}</a><span class="issue-arrow">-></span><span class="issue-target">${escapeHtml(bl.link)}</span></li>`;
+    return `<li class="issue-item">${helpMarker(bl.help_refs)}<a class="file-link" data-path="${escapeHtml(bl.from)}" title="Open in editor">${escapeHtml(bl.from)}</a><span class="issue-arrow">-></span><span class="issue-target">${escapeHtml(bl.link)}</span></li>`;
   }).join('');
 
   return `
     <div class="issue-section" data-section="${sectionKey}">
       <h3>${escapeHtml(title)} (${links.length})</h3>
+      <ul class="issue-list">${listItems}</ul>
+    </div>
+  `;
+}
+
+function renderBrokenAnchorsSection(title, anchors, sectionKey) {
+  const listItems = anchors.map(ba => {
+    // The missing fragment is usually visible in the link itself; spell it out only when
+    // it isn't, as for a footnote whose backlink the build generates.
+    const shown = escapeHtml(ba.link);
+    const missing = ba.link.endsWith('#' + ba.fragment)
+      ? `<span class="issue-target">${shown}</span>`
+      : `<span class="issue-target">${shown}</span> <em>(no #${escapeHtml(ba.fragment)})</em>`;
+    return `<li class="issue-item">${helpMarker(ba.help_refs)}<a class="file-link" data-path="${escapeHtml(ba.from)}" title="Open in editor">${escapeHtml(ba.from)}</a><span class="issue-arrow">-></span>${missing}</li>`;
+  }).join('');
+
+  return `
+    <div class="issue-section" data-section="${sectionKey}">
+      <h3>${escapeHtml(title)} (${anchors.length})</h3>
       <ul class="issue-list">${listItems}</ul>
     </div>
   `;

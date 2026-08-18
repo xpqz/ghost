@@ -2,3 +2,7 @@
 /target-shared
 TMP/
 help_urls.h
+# Kept locally but not tracked, as help_urls.h above: the external audit reports
+# ghost is checked against, and ghost's own report output.
+docs.dyalog.com-*.html
+links.txt

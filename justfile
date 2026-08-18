@@ -86,10 +86,14 @@ install:
 gui-dev:
     cd ghost-gui && cargo tauri dev
 
-# Build the GUI for release (creates .app and .dmg on macOS)
+# Build the GUI for release (Ghost.app only; see gui-dmg for a disk image)
 gui-build:
+    cd ghost-gui && cargo tauri build --bundles app
+
+# Build the GUI release and a .dmg (needs Finder Automation permission)
+gui-dmg:
     cd ghost-gui && cargo tauri build
 
-# Open the built DMG location in Finder (macOS)
+# Open the built bundle location in Finder (macOS)
 gui-open-bundle:
-    open target/release/bundle/dmg/
+    open "{{ CARGO_TARGET_DIR }}/release/bundle/macos/"

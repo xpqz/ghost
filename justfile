@@ -76,9 +76,9 @@ run-lang:
 run MKDOCS HELP:
     cargo run -- --mkdocs-yaml {{MKDOCS}} --help-urls {{HELP}}
 
-# Build and install ghost to ~/.cargo/bin
+# Build and install the ghost CLI to ~/.cargo/bin
 install:
-    cargo install --path .
+    cargo install --path ghost-cli --locked
 
 # === GUI Commands ===
 

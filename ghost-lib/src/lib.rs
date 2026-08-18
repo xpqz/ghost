@@ -90,12 +90,6 @@ pub struct BrokenLink {
     pub help_refs: Vec<HelpRef>,
 }
 
-#[derive(Debug, Default)]
-pub struct LinkMaps {
-    pub url_to_src: HashMap<String, PathBuf>,
-    pub src_to_url: HashMap<PathBuf, String>,
-}
-
 /// Which source files to produce a detailed processing trace for. Matched by path
 /// *suffix*, case- and separator-insensitive, so a user can paste the tail of a path
 /// shown in a report (e.g. `system-functions/system-functions-by-category.md`). Empty
@@ -154,36 +148,20 @@ impl Tracer {
     }
 }
 
-/// Outcome of resolving a `.md` link in the merged monorepo docs tree, carrying enough
-/// detail for the trace to explain *why* a link failed.
-enum MergedResolve {
-    Resolved(PathBuf),
-    /// The link climbed out of the merged docs root (too many `../`).
-    EscapedRoot,
-    /// The first path segment names no known subsite.
-    UnknownSubsite(String),
-    /// The path mapped into a real subsite but no such file exists there.
-    FileMissing(PathBuf),
+/// What MkDocs does with one relative link in a page's body.
+enum Rewrite {
+    /// MkDocs rewrote the href to point at this source file, so the link works.
+    Rewritten(PathBuf),
+    /// The href was emitted verbatim, for the stated reason. Whether it works is then
+    /// down to the browser resolving it from the page's own directory URL.
+    Verbatim(String),
 }
 
-impl MergedResolve {
-    fn resolved(&self) -> Option<&PathBuf> {
-        match self {
-            MergedResolve::Resolved(p) => Some(p),
-            _ => None,
-        }
-    }
-
-    fn reason(&self) -> String {
-        match self {
-            MergedResolve::Resolved(p) => format!("resolves → {}", p.display()),
-            MergedResolve::EscapedRoot => {
-                "escapes the merged docs root (too many '../')".to_string()
-            }
-            MergedResolve::UnknownSubsite(s) => format!("'{s}' is not a subsite"),
-            MergedResolve::FileMissing(p) => format!("no such file {}", p.display()),
-        }
-    }
+/// Whether a verbatim href lands on a page the site actually serves.
+enum Served {
+    Page(PathBuf),
+    /// Nothing is served there; the string says why, for the trace.
+    Missing(String),
 }
 
 pub fn audit(mkdocs_yaml: &Path, help_urls: &Path) -> Result<AuditResult, Box<dyn Error>> {
@@ -219,8 +197,7 @@ pub fn audit_traced(
     let files_set: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut ghost = orphans(&pages, &files); // markdown files in the file system not referenced by nav
 
-    let link_maps = build_link_maps(&config.nav, parent)?;
-    let subsite_map = build_subsite_map(&config.nav, parent);
+    let mounts = build_subsite_mounts(&config.nav, parent);
 
     // Each HELP_URL entry maps a page to the line it is defined on in help_urls.h.
     // Group by page so a broken link on a help-referenced page can cite every line that
@@ -271,10 +248,8 @@ pub fn audit_traced(
             &file_contents,
             &files_set,
             parent,
-            &include_dirs,
-            &link_maps,
             &help_refs,
-            &subsite_map,
+            &mounts,
             &mut tracer,
         )?;
 
@@ -562,7 +537,144 @@ pub fn extract_links(markdown: &str) -> Vec<String> {
         }
     }
 
+    // Regex fallback, for the same reason as in `extract_image_refs`: pulldown_cmark
+    // misparses a raw HTML block that butts straight up against a fenced code block —
+    // `<h2 class="example">Examples</h2>` on the line before ```apl is the shape that does
+    // it — and swallows the rest of the file. In the Dyalog docs that silently hid 94
+    // links across 28 files, several of them broken. Scan the source directly for what the
+    // AST walk missed, with code blanked out first so that APL session output and .NET
+    // signatures (`Create[T1](T1)`, `↑[.5](1 2)(3 4)`) can't masquerade as links.
+    let mut from_ast: HashMap<String, usize> = HashMap::new();
+    for link in &links {
+        *from_ast.entry(link.clone()).or_default() += 1;
+    }
+    let mut missed = Vec::new();
+    for dest in inline_link_targets(&blank_code(markdown)) {
+        match from_ast.get_mut(&dest) {
+            // Already found by the AST walk. Decrement, so a page that really does link to
+            // the same target twice is still reported twice.
+            Some(seen) if *seen > 0 => *seen -= 1,
+            _ => missed.push(dest),
+        }
+    }
+    links.extend(missed);
+
     links
+}
+
+/// Destinations of inline `[text](target)` links, skipping images (`![alt](src)`).
+fn inline_link_targets(markdown: &str) -> Vec<String> {
+    let re = Regex::new(r"\[[^\]\n]*\]\(\s*([^)\s]+)").unwrap();
+    let bytes = markdown.as_bytes();
+    re.captures_iter(markdown)
+        .filter(|caps| {
+            let start = caps.get(0).map_or(0, |m| m.start());
+            start == 0 || bytes[start - 1] != b'!'
+        })
+        .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
+        .collect()
+}
+
+/// Blank out fenced code blocks and inline code spans, keeping the line structure so the
+/// result still lines up with the source. Anything inside code is content, not a link.
+fn blank_code(markdown: &str) -> String {
+    let raw: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    // Fence character, its length, and the line it opened on.
+    let mut fence: Option<(char, usize, usize)> = None;
+
+    for (n, line) in raw.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+        let run = marker.map_or(0, |m| trimmed.chars().take_while(|c| *c == m).count());
+
+        match fence {
+            // A closing fence uses the same character, is at least as long, and carries
+            // nothing else on the line.
+            Some((open, len, _)) => {
+                out.push(blank_line(line));
+                if marker == Some(open) && run >= len && trimmed[run..].trim().is_empty() {
+                    fence = None;
+                }
+            }
+            None if indent <= 3 && run >= 3 => {
+                fence = marker.map(|m| (m, run, n));
+                out.push(blank_line(line));
+            }
+            None => out.push(blank_code_spans(line)),
+        }
+    }
+
+    // A fence still open at end of file was more likely a misread line than a real code
+    // block: these docs contain fences opened mid-line, whose *closing* fence is then the
+    // first one to appear at the start of a line. Rather than let that swallow everything
+    // after it, treat the unterminated opener as ordinary text.
+    if let Some((_, _, from)) = fence {
+        for (n, line) in raw.iter().enumerate().skip(from) {
+            out[n] = blank_code_spans(line);
+        }
+    }
+
+    out.concat()
+}
+
+/// Every character of `line` replaced with a space, keeping the line ending.
+fn blank_line(line: &str) -> String {
+    line.chars()
+        .map(|c| if c == '\n' || c == '\r' { c } else { ' ' })
+        .collect()
+}
+
+/// Blank inline code spans within one line. The backticks go too, so that a link whose
+/// text is code — ``[`⎕PP`](pp)``, the dominant form in these docs — still reads as
+/// `[     ](pp)` and matches.
+fn blank_code_spans(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] != '`' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let open = chars[i..].iter().take_while(|c| **c == '`').count();
+
+        // A code span ends at the next backtick run of exactly the same length.
+        let mut j = i + open;
+        let close = loop {
+            if j >= chars.len() {
+                break None;
+            }
+            if chars[j] == '`' {
+                let run = chars[j..].iter().take_while(|c| **c == '`').count();
+                if run == open {
+                    break Some(j);
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        };
+
+        match close {
+            Some(end) => {
+                for _ in i..end + open {
+                    out.push(' ');
+                }
+                i = end + open;
+            }
+            // Unterminated run: not a code span, so keep it verbatim.
+            None => {
+                out.extend(std::iter::repeat_n('`', open));
+                i += open;
+            }
+        }
+    }
+
+    out
 }
 
 /// Extract image references from markdown content.
@@ -732,59 +844,29 @@ fn resolve_image_ref(
 /// A normalised internal link target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    /// Target path, always ending in `.md` (anchor stripped, extension added if absent).
+    /// The link path exactly as authored, minus any `#fragment`/`?query`. This is the
+    /// literal href MkDocs emits when it declines to rewrite the link, so it has to keep
+    /// the author's extension, trailing slash and any stray `//` intact — those are
+    /// precisely what decide whether the link resolves.
     pub target: String,
-    /// Whether the author wrote an explicit `.md` extension on the original link.
-    /// Directory-style (`foo/`) and extensionless (`foo`) links are `false` — MkDocs
-    /// serves those as directory URLs, whereas an explicit `.md` is only rewritten when
-    /// the target resolves within the same subsite.
-    pub had_md: bool,
 }
 
-/// Normalise a single raw link, classifying whether it carried an explicit `.md`
-/// extension. Returns `None` for external, mailto, empty, or non-markdown links
-/// (which we don't check).
+/// Normalise a single raw link. Returns `None` for external, mailto, empty, or
+/// non-markdown links (which we don't check). Whether MkDocs rewrites the link is
+/// `mkdocs_rewrite`'s decision, not this function's.
 fn normalise_one(link: &str) -> Option<Link> {
-    // drop page-internal anchors first
-    let mut link = link.split('#').next().unwrap_or("").trim().to_string();
-    if link.is_empty() {
+    let path = strip_fragment(link).trim();
+    if path.is_empty() || path.starts_with("http") || path.starts_with("mailto:") {
         return None;
     }
 
-    // skip externals and mailto
-    if link.starts_with("http") || link.starts_with("mailto:") {
-        return None;
-    }
-
-    // trailing slash → directory style; strip and add .md
-    if link.ends_with('/') {
-        link = link.trim_end_matches('/').to_string();
-        if link.is_empty() {
-            return None;
-        }
-        link.push_str(".md");
-        return Some(Link {
-            target: link,
-            had_md: false,
-        });
-    }
-
-    let path = Path::new(&link);
-    match path.extension() {
-        Some(ext) if ext.eq_ignore_ascii_case("md") => Some(Link {
-            target: link,
-            had_md: true,
+    // A non-markdown extension means a static asset; images and other assets are checked
+    // separately, so drop those here. Extensionless and directory-style links stay.
+    match Path::new(path).extension() {
+        Some(ext) if !ext.eq_ignore_ascii_case("md") => None,
+        _ => Some(Link {
+            target: path.to_string(),
         }),
-        Some(_) => None, // non-markdown => drop
-        None => {
-            // add .md when no extension (directory/page-style link)
-            let mut with_ext = link;
-            with_ext.push_str(".md");
-            Some(Link {
-                target: with_ext,
-                had_md: false,
-            })
-        }
     }
 }
 
@@ -805,10 +887,44 @@ fn link_has_mixed_case(target: &str) -> bool {
     target.chars().any(|c| c.is_ascii_uppercase())
 }
 
+/// A link with any `#fragment` or `?query` removed.
+fn strip_fragment(link: &str) -> &str {
+    link.split(['#', '?']).next().unwrap_or("")
+}
+
+/// The host this documentation is published on. ghost is only ever run against this one
+/// repository, so a fully-qualified link to this host is a link into the very site being
+/// audited rather than an external reference — which is what lets the `docs/` rule below
+/// judge it.
+const DOCS_SITE_HOST: &str = "docs.dyalog.com";
+
+/// The path part of a link *into this documentation site*, or `None` for a genuinely
+/// external link. Covers relative and site-absolute links, plus fully-qualified URLs
+/// pointing back at the published site.
+fn path_within_this_site(link: &str) -> Option<&str> {
+    let path = strip_fragment(link);
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = path.strip_prefix(scheme) {
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            return (host == DOCS_SITE_HOST).then_some(path);
+        }
+    }
+    (!path.contains("://") && !path.starts_with("mailto:")).then_some(path)
+}
+
+/// A `docs` path segment is always an authoring fault, never a link that merely happens to
+/// be broken. Each subsite's `docs/` directory is its content *root*: the monorepo plugin
+/// mounts what is inside it at `<mount>/`, so `docs` cannot appear in any URL the site
+/// serves. A link containing one was written from the repository layout instead of the
+/// published one, and stays wrong however the surrounding paths are adjusted.
+fn link_has_docs_segment(path: &str) -> bool {
+    path.split('/').any(|segment| segment == "docs")
+}
+
 /// Normalise a relative path, returning `None` if a `..` component escapes the root
-/// instead of silently clamping. (`normalise_url` clamps, which is correct for browser-
-/// style links that legitimately stop at the site root, but wrong for the MkDocs source-
-/// relative `.md` resolution below, where escaping the merged root means "unresolvable".)
+/// instead of silently clamping — for the MkDocs source-relative `.md` resolution below,
+/// escaping the merged root means "unresolvable". (Browser-style resolution in
+/// `resolve_url` reports the same condition as an error for its own reasons.)
 fn normalise_rel_strict(path: &Path) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for comp in path.components() {
@@ -823,109 +939,215 @@ fn normalise_rel_strict(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Resolve a `.md` link the way MkDocs (with the monorepo plugin) rewrites it: source-
-/// relative within the *merged* docs tree, where each subsite's `docs/` is mounted at
-/// `<merged>/<subsite>/`. Returns the on-disk target when it resolves to a real markdown
-/// file (so MkDocs rewrites the link to a working URL), or `None` when it escapes the
-/// merged root or no such file exists — in which case MkDocs leaves the literal `.md`
-/// href, which 404s on the directory-URL site (issue #876).
-fn resolve_md_link_merged(
-    src: &Path,
-    link: &str,
-    files_set: &HashSet<PathBuf>,
-    subsite_map: &HashMap<String, PathBuf>,
-) -> MergedResolve {
-    // Structural fallback: if src isn't under a subsite `docs/` dir we can't map it.
-    let Some(docs_dir) = src
+/// Where a source file sits in the merged monorepo docs tree, and the URL it is served
+/// at. The monorepo plugin mounts each subsite's `docs/` at `<merged>/<mount>/`, where
+/// `<mount>` is the slugified `site_name`; the root `mkdocs.yml`'s own `docs/` *is* the
+/// merged root.
+struct MergedPage {
+    /// Source URI in the merged tree, e.g.
+    /// `net-interface-guide/writing-dotnet-classes/tutorial.md`.
+    src_uri: String,
+    /// The directory URL the page is served at, which is what a browser resolves the
+    /// page's relative links against: `…/tutorial` for `tutorial.md`, but `…/foo` for
+    /// `foo/index.md` — an index page is served at its own directory, one level
+    /// shallower, so its links start from one level further up.
+    url_dir: String,
+}
+
+fn merged_page(src: &Path, monorepo_root: &Path, mounts: &SubsiteMounts) -> Option<MergedPage> {
+    let docs_dir = src
         .ancestors()
-        .find(|a| a.file_name() == Some("docs".as_ref()))
-    else {
-        return MergedResolve::FileMissing(PathBuf::from(link));
-    };
-    let (Some(subsite_dir), Some(subsite_name)) = (
-        docs_dir.parent(),
-        docs_dir.parent().and_then(|d| d.file_name()),
-    ) else {
-        return MergedResolve::FileMissing(PathBuf::from(link));
-    };
-    let Some(monorepo_root) = subsite_dir.parent() else {
-        return MergedResolve::FileMissing(PathBuf::from(link));
-    };
-    let Ok(path_within_docs) = src.strip_prefix(docs_dir) else {
-        return MergedResolve::FileMissing(PathBuf::from(link));
-    };
+        .find(|a| a.file_name() == Some("docs".as_ref()))?;
+    let subsite_dir: PathBuf = docs_dir.parent()?.components().collect();
+    let rel = fwd_rel(src, docs_dir);
 
-    // Merged-tree directory containing the source file: `<subsite>/<dir within docs>`.
-    let src_merged = Path::new(subsite_name)
-        .join(path_within_docs)
-        .with_extension("");
-    let merged_dir = src_merged.parent().unwrap_or_else(|| Path::new(""));
-
-    let link_no_ext = Path::new(link).with_extension("");
-    let merged_target = if link.starts_with('/') {
-        // Site-absolute link: relative to the merged root.
-        link_no_ext
-            .strip_prefix("/")
-            .unwrap_or(&link_no_ext)
-            .to_path_buf()
+    let src_uri = if subsite_dir == monorepo_root.components().collect::<PathBuf>() {
+        rel
     } else {
-        merged_dir.join(&link_no_ext)
+        format!("{}/{rel}", mounts.dir_to_slug.get(&subsite_dir)?)
     };
 
-    let Some(normalized) = normalise_rel_strict(&merged_target) else {
-        return MergedResolve::EscapedRoot;
+    // Strip `.md`, then drop a trailing `index` segment: MkDocs serves `a/index.md` at
+    // `a/`, so its relative links resolve from `a/`, not from `a/index/`.
+    let stem = src_uri.strip_suffix(".md").unwrap_or(&src_uri);
+    let url_dir = match stem.rsplit_once('/') {
+        Some((parent, "index")) => parent.to_string(),
+        None if stem == "index" => String::new(),
+        _ => stem.to_string(),
     };
 
-    // Map merged path `<subsite>/<rest>` back to `<subsite dir>/docs/<rest>.md`. The
-    // first segment is a slugified site_name, which may differ from the directory name.
-    let mut comps = normalized.split('/').filter(|s| !s.is_empty());
-    let Some(first) = comps.next() else {
-        return MergedResolve::FileMissing(PathBuf::from(link));
-    };
-    let is_subsite =
-        subsite_map.contains_key(first) || monorepo_root.join(first).join("docs").is_dir();
-    let subsite_dir_for_first = subsite_map
-        .get(first)
-        .cloned()
-        .unwrap_or_else(|| monorepo_root.join(first));
-    let candidate = comps
-        .fold(subsite_dir_for_first.join("docs"), |acc, c| acc.join(c))
-        .with_extension("md")
-        .components()
-        .collect::<PathBuf>();
+    Some(MergedPage { src_uri, url_dir })
+}
 
-    match check_with_index_fallback(&candidate, files_set) {
-        Some(p) => MergedResolve::Resolved(p),
-        None if !is_subsite => MergedResolve::UnknownSubsite(first.to_string()),
-        None => MergedResolve::FileMissing(candidate),
+/// Decide what MkDocs 1.6 does with one of `page`'s links.
+///
+/// `_RelativePathTreeprocessor.path_to_url` rewrites a link only when
+/// `normpath(dirname(src_uri)/href)` is *exactly* a source file in the merged tree. That
+/// is an exact `src_uri` lookup, so only a path already ending in `.md` can match, and
+/// none of the `index.md`/`.md`-appending guesses in `_possible_target_uris` apply — those
+/// only feed the "Did you mean" warning. Anything else is emitted verbatim.
+///
+/// Note `normpath` collapses a trailing slash and repeated slashes, so `index.md/#frag`
+/// *is* rewritten (it normalises onto `index.md`), while a bare `pp` never is.
+fn mkdocs_rewrite(
+    page: &MergedPage,
+    link: &str,
+    monorepo_root: &Path,
+    mounts: &SubsiteMounts,
+    files_set: &HashSet<PathBuf>,
+) -> Rewrite {
+    // A site-absolute href is never rewritten: `validation.links.absolute_links` defaults
+    // to leaving it exactly as written.
+    if link.starts_with('/') {
+        return Rewrite::Verbatim("site-absolute href, never rewritten".to_string());
+    }
+
+    let src_dir = page.src_uri.rsplit_once('/').map_or("", |(d, _)| d);
+    let Some(target) = normalise_rel_strict(&Path::new(src_dir).join(link)) else {
+        return Rewrite::Verbatim("climbs above the merged docs root".to_string());
+    };
+    if !target.ends_with(".md") {
+        return Rewrite::Verbatim(format!("'{target}' is not a `.md` source path"));
+    }
+
+    let (subsite_dir, rest) = split_mount(&target, monorepo_root, mounts);
+    let candidate: PathBuf = subsite_dir.join("docs").join(&rest).components().collect();
+    if files_set.contains(&candidate) || candidate.is_file() {
+        Rewrite::Rewritten(candidate)
+    } else {
+        Rewrite::Verbatim(format!("no source file '{target}'"))
     }
 }
 
-/// Map each subsite's slugified `site_name` (and its directory name, as a fallback) to
-/// the subsite's root directory. The mkdocs-monorepo plugin mounts each `!include`d
-/// subsite at the slug of its `site_name`, which need not match the directory name —
-/// e.g. `.NET Interface Guide` → `net-interface-guide` while the directory is
-/// `dotnet-interface-guide`. Cross-subsite links use the slug, so resolution must be
-/// able to map that slug back to the directory on disk.
-pub fn build_subsite_map(nav: &[NavItem], mkdocs_dir: &Path) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
-    collect_subsite_mounts(nav, mkdocs_dir, &mut map);
-    map
+/// Where the browser lands when it follows a verbatim href from `page`, and whether the
+/// site serves anything there. Every page is served as a directory URL, so a relative
+/// href resolves against the page's *own* directory: `pp` on `system-functions/csv/`
+/// means `system-functions/csv/pp`, not `system-functions/pp`.
+fn serve_url(
+    page: &MergedPage,
+    link: &str,
+    monorepo_root: &Path,
+    mounts: &SubsiteMounts,
+    files_set: &HashSet<PathBuf>,
+) -> Served {
+    let url = match resolve_url(&page.url_dir, link) {
+        Ok(url) => url,
+        Err(why) => return Served::Missing(format!("href resolves nowhere: {why}")),
+    };
+    match source_for_url(&url, monorepo_root, mounts, files_set) {
+        Some(source) => Served::Page(source),
+        None => Served::Missing(format!("nothing is served at '{url}'")),
+    }
 }
 
-fn collect_subsite_mounts(nav: &[NavItem], mkdocs_dir: &Path, map: &mut HashMap<String, PathBuf>) {
+/// Join a relative href onto a base directory URL the way a browser does: split on `/`
+/// and apply `.` and `..`.
+///
+/// A `..` that climbs above the merged root is an error rather than being clamped, because
+/// these docs are deployed under a version prefix (`/21.0/`): climbing out of the merged
+/// root leaves the documentation altogether and 404s. A site-absolute href restarts from
+/// the merged root — an approximation, since the deployment prefix is not knowable from
+/// `mkdocs.yml`, but it does catch an absolute href that names no page at all.
+///
+/// Repeated slashes are collapsed. They survive browser resolution, but the server
+/// collapses them and serves the page regardless (verified: `/21.0//object-reference/…`
+/// returns 200), so a stray `//` is untidy rather than broken.
+fn resolve_url(base: &str, link: &str) -> Result<String, String> {
+    let (link, absolute) = match link.strip_prefix('/') {
+        Some(rest) => (rest, true),
+        None => (link, false),
+    };
+    let mut parts: Vec<&str> = if absolute {
+        Vec::new()
+    } else {
+        base.split('/').filter(|s| !s.is_empty()).collect()
+    };
+
+    for segment in link.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err("climbs above the site root (too many '../')".to_string());
+                }
+            }
+            segment => parts.push(segment),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// Split a merged-tree path into the subsite directory it belongs to and the path within
+/// that subsite's `docs/`. A first segment that is not a mount belongs to the root
+/// `mkdocs.yml`'s own `docs/`, which is the merged root itself.
+fn split_mount(path: &str, monorepo_root: &Path, mounts: &SubsiteMounts) -> (PathBuf, String) {
+    let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+    match mounts.slug_to_dir.get(first) {
+        Some(dir) => (dir.clone(), rest.to_string()),
+        None => (monorepo_root.to_path_buf(), path.to_string()),
+    }
+}
+
+/// The markdown source that serves a merged-tree URL, if any. Pages are served as
+/// directories, so `a/b` is served by `a/b.md` or by `a/b/index.md`.
+fn source_for_url(
+    url: &str,
+    monorepo_root: &Path,
+    mounts: &SubsiteMounts,
+    files_set: &HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let (dir, rest) = split_mount(url, monorepo_root, mounts);
+    let docs = dir.join("docs");
+    let rest = rest.trim_end_matches('/');
+
+    let candidates = if rest.is_empty() {
+        vec![docs.join("index.md")]
+    } else {
+        vec![
+            docs.join(format!("{rest}.md")),
+            docs.join(rest).join("index.md"),
+        ]
+    };
+    candidates
+        .into_iter()
+        .map(|c| c.components().collect::<PathBuf>())
+        .find(|c| files_set.contains(c) || c.is_file())
+}
+
+/// The mount points of the monorepo's subsites, in both directions.
+#[derive(Debug, Default)]
+pub struct SubsiteMounts {
+    /// URL mount → subsite root directory.
+    pub slug_to_dir: HashMap<String, PathBuf>,
+    /// Subsite root directory → URL mount.
+    pub dir_to_slug: HashMap<PathBuf, String>,
+}
+
+/// Find where the mkdocs-monorepo plugin mounts each `!include`d subsite. The mount is the
+/// slugified `site_name`, which need not match the directory name — e.g.
+/// `.NET Interface Guide` → `net-interface-guide` while the directory is
+/// `dotnet-interface-guide`. Only the slug is a real URL segment: a link that spells out
+/// the directory name instead 404s, so the directory name must *not* be registered as a
+/// mount however plausible it looks on disk.
+pub fn build_subsite_mounts(nav: &[NavItem], mkdocs_dir: &Path) -> SubsiteMounts {
+    let mut mounts = SubsiteMounts::default();
+    collect_subsite_mounts(nav, mkdocs_dir, &mut mounts);
+    mounts
+}
+
+fn collect_subsite_mounts(nav: &[NavItem], mkdocs_dir: &Path, mounts: &mut SubsiteMounts) {
     for item in nav {
         match item {
             NavItem::Page(m) => {
                 for value in m.values() {
                     if let Some(include_path) = parse_include_target(value) {
-                        register_subsite_mount(include_path, mkdocs_dir, map);
+                        register_subsite_mount(include_path, mkdocs_dir, mounts);
                     }
                 }
             }
             NavItem::Section(m) => {
                 for children in m.values() {
-                    collect_subsite_mounts(children, mkdocs_dir, map);
+                    collect_subsite_mounts(children, mkdocs_dir, mounts);
                 }
             }
             NavItem::PlainPath(_) => {}
@@ -933,11 +1155,7 @@ fn collect_subsite_mounts(nav: &[NavItem], mkdocs_dir: &Path, map: &mut HashMap<
     }
 }
 
-fn register_subsite_mount(
-    include_path: &str,
-    mkdocs_dir: &Path,
-    map: &mut HashMap<String, PathBuf>,
-) {
+fn register_subsite_mount(include_path: &str, mkdocs_dir: &Path, mounts: &mut SubsiteMounts) {
     let include_file = mkdocs_dir.join(include_path);
     let Some(parent) = include_file.parent() else {
         return;
@@ -951,121 +1169,26 @@ fn register_subsite_mount(
         return;
     };
 
-    // The directory name is a valid mount key when site_name slugifies to it.
-    if let Some(dir_name) = subsite_dir.file_name().and_then(|s| s.to_str()) {
-        map.entry(dir_name.to_string())
-            .or_insert_with(|| subsite_dir.clone());
-    }
-    // The slugified site_name is the actual URL mount point.
-    if let Some(site_name) = &config.site_name {
-        map.entry(slugify(site_name))
-            .or_insert_with(|| subsite_dir.clone());
-    }
-    // Nested includes, if any.
-    collect_subsite_mounts(&config.nav, &subsite_dir, map);
-}
-
-// Complex. Map the "virtual" hierarchy as defined by the nav onto the file system so that
-// we can check links for validity.
-pub fn build_link_maps(nav: &[NavItem], mkdocs_dir: &Path) -> Result<LinkMaps, Box<dyn Error>> {
-    let mut maps = LinkMaps::default();
-    build_link_maps_inner(
-        nav,
-        mkdocs_dir,
-        mkdocs_dir,
-        Path::new(""),
-        &mut maps.url_to_src,
-        &mut maps.src_to_url,
-    )?;
-    Ok(maps)
-}
-
-fn build_link_maps_inner(
-    nav: &[NavItem],
-    mkdocs_dir: &Path,
-    site_root: &Path,
-    url_prefix: &Path,
-    url_to_src: &mut HashMap<String, PathBuf>,
-    src_to_url: &mut HashMap<PathBuf, String>,
-) -> Result<(), Box<dyn Error>> {
-    for item in nav {
-        match item {
-            NavItem::Page(map) => {
-                for path in map.values() {
-                    if let Some(include_path) = parse_include_target(path) {
-                        let include_file = mkdocs_dir.join(include_path);
-                        let include_contents = fs::read_to_string(&include_file)?;
-                        let include_config: MkDocsConfig = serde_yaml::from_str(&include_contents)?;
-                        let include_parent = include_file
-                            .parent()
-                            .ok_or_else(|| io::Error::other("include has no parent"))?
-                            .components()
-                            .collect::<PathBuf>();
-                        let mut child_prefix = url_prefix.to_path_buf();
-                        if let Ok(rel) = include_parent.strip_prefix(site_root) {
-                            child_prefix = child_prefix.join(rel);
-                        }
-                        build_link_maps_inner(
-                            &include_config.nav,
-                            &include_parent,
-                            site_root,
-                            &child_prefix,
-                            url_to_src,
-                            src_to_url,
-                        )?;
-                    } else {
-                        insert_mapping(path, mkdocs_dir, url_prefix, url_to_src, src_to_url);
-                    }
-                }
-            }
-            NavItem::Section(map) => {
-                for (section, children) in map {
-                    let slug = slugify(section);
-                    let new_prefix = url_prefix.join(slug);
-                    build_link_maps_inner(
-                        children,
-                        mkdocs_dir,
-                        site_root,
-                        &new_prefix,
-                        url_to_src,
-                        src_to_url,
-                    )?;
-                }
-            }
-            NavItem::PlainPath(path) => {
-                insert_mapping(path, mkdocs_dir, url_prefix, url_to_src, src_to_url);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn insert_mapping(
-    nav_path: &str,
-    mkdocs_dir: &Path,
-    url_prefix: &Path,
-    url_to_src: &mut HashMap<String, PathBuf>,
-    src_to_url: &mut HashMap<PathBuf, String>,
-) {
-    let fs_path = mkdocs_dir
-        .join("docs")
-        .join(nav_path)
-        .components()
-        .collect::<PathBuf>();
-    let rendered = if url_prefix.as_os_str().is_empty() {
-        normalise_url(&Path::new(nav_path).with_extension(""))
-    } else {
-        let stem = Path::new(nav_path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| nav_path.to_string());
-        normalise_url(&url_prefix.join(stem))
+    // `site_name` is what the plugin slugifies into the mount point; fall back to the
+    // directory name only when the subsite declares no name at all.
+    let mount = match &config.site_name {
+        Some(name) => slugify(name),
+        None => match subsite_dir.file_name().and_then(|s| s.to_str()) {
+            Some(dir_name) => dir_name.to_string(),
+            None => return,
+        },
     };
-    url_to_src
-        .entry(rendered.clone())
-        .or_insert(fs_path.clone());
-    src_to_url.entry(fs_path).or_insert(rendered);
+    mounts
+        .slug_to_dir
+        .entry(mount.clone())
+        .or_insert_with(|| subsite_dir.clone());
+    mounts
+        .dir_to_slug
+        .entry(subsite_dir.clone())
+        .or_insert(mount);
+
+    // Nested includes, if any.
+    collect_subsite_mounts(&config.nav, &subsite_dir, mounts);
 }
 
 fn slugify(s: &str) -> String {
@@ -1074,82 +1197,19 @@ fn slugify(s: &str) -> String {
     slug.trim_matches('-').to_ascii_lowercase()
 }
 
-fn normalise_url(path: &Path) -> String {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                parts.pop();
-            }
-            _ => parts.push(comp.as_os_str().to_string_lossy().into_owned()),
-        }
-    }
-    parts.join("/")
-}
-
-pub fn resolve_link(from_src: &Path, link: &str, maps: &LinkMaps) -> Option<PathBuf> {
-    let rendered = rendered_url_for_link(from_src, link, maps)?;
-    lookup_url(&rendered, &maps.url_to_src)
-}
-
-fn rendered_url_for_link(from_src: &Path, link: &str, maps: &LinkMaps) -> Option<String> {
-    let from_url = maps.src_to_url.get(from_src)?;
-    let target = link.trim_start_matches('/');
-    let base_dir = Path::new(from_url)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
-    let mut joined = if link.starts_with('/') {
-        PathBuf::from(target)
-    } else {
-        base_dir.join(target)
-    };
-    joined = joined.with_extension("");
-    Some(normalise_url(&joined))
-}
-
-fn lookup_url(rendered: &str, url_to_src: &HashMap<String, PathBuf>) -> Option<PathBuf> {
-    if let Some(p) = url_to_src.get(rendered) {
-        return Some(p.clone());
-    }
-    let mut alt = rendered.trim_end_matches('/').to_string();
-    if let Some(p) = url_to_src.get(&alt) {
-        return Some(p.clone());
-    }
-    alt.push_str("/index");
-    url_to_src.get(&alt).cloned()
-}
-
-/// Check if a candidate path exists, falling back to {path_without_ext}/index.md
-/// This handles MkDocs convention where `foo.md` can also be `foo/index.md`
-fn check_with_index_fallback(candidate: &Path, files_set: &HashSet<PathBuf>) -> Option<PathBuf> {
-    // Normalize the candidate path to resolve any ".." components
-    let normalized = normalize_path(candidate);
-
-    // Try the path as-is
-    if normalized.is_file() || files_set.contains(&normalized) {
-        return Some(normalized);
-    }
-
-    // Try {stem}/index.md fallback
-    let stem = normalized.with_extension("");
-    let index_candidate = stem.join("index.md");
-    if index_candidate.is_file() || files_set.contains(&index_candidate) {
-        return Some(index_candidate);
-    }
-
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
+/// Check every link on every scanned page, and collect the pages they reach.
+///
+/// Each link gets exactly the test MkDocs applies: it is valid if MkDocs rewrites it
+/// (`mkdocs_rewrite`), and otherwise valid only if the verbatim href left behind lands on
+/// a served page (`serve_url`). There are deliberately no filesystem fallbacks beyond
+/// those two — a link that happens to name a real file on disk but resolves under neither
+/// rule is broken on the site, and used to be accepted silently.
 fn analyse_links(
     files: &[(PathBuf, String)],
     files_set: &HashSet<PathBuf>,
     mkdocs_dir: &Path,
-    include_dirs: &[PathBuf],
-    link_maps: &LinkMaps,
     help_refs: &HashMap<PathBuf, Vec<HelpRef>>,
-    subsite_map: &HashMap<String, PathBuf>,
+    mounts: &SubsiteMounts,
     tracer: &mut Tracer,
 ) -> io::Result<(HashSet<PathBuf>, Vec<BrokenLink>)> {
     let mut referenced = HashSet::new();
@@ -1161,25 +1221,70 @@ fn analyse_links(
 
     for (src, content) in files {
         let src_help_refs = help_refs.get(src).cloned().unwrap_or_default();
-        let links: Vec<Link> = extract_links(content)
+        // Keep each link as authored alongside its normalised form. The `docs/` rule below
+        // applies to links into this site whether or not they are fully qualified, so an
+        // external-looking URL back to the published site still has to be looked at, even
+        // though `normalise_one` rightly declines to resolve it.
+        let links: Vec<(String, Option<Link>)> = extract_links(content)
             .into_iter()
-            .filter_map(|l| normalise_one(&l))
+            .map(|raw| {
+                let normalised = normalise_one(&raw);
+                (raw, normalised)
+            })
+            .filter(|(raw, normalised)| {
+                normalised.is_some()
+                    || path_within_this_site(raw).is_some_and(link_has_docs_segment)
+            })
             .collect();
         let tracing = tracer.traces(src);
+
+        let Some(page) = merged_page(src, mkdocs_dir, mounts) else {
+            if tracing {
+                tracer.record(
+                    src,
+                    "not inside a mounted subsite `docs/` dir → links not checked",
+                );
+            }
+            continue;
+        };
         if tracing {
+            tracer.record(src, format!("merged source uri: {}", page.src_uri));
+            tracer.record(src, format!("served at        : {}/", page.url_dir));
             tracer.record(src, format!("internal links: {}", links.len()));
         }
-        for Link {
-            target: link,
-            had_md,
-        } in links
-        {
+
+        for (raw, normalised) in links {
             if tracing {
-                tracer.record(src, format!("LINK  {link}  (had_md={had_md})"));
+                tracer.record(src, format!("LINK  {raw}"));
             }
 
-            // 0a) Filenames are mandated lower-case: a mixed-case link is broken on
-            // the case-sensitive production server even if it resolves locally.
+            // A `docs` segment is an outright authoring fault, so say so rather than
+            // letting it surface as an ordinary unresolved link.
+            if let Some(path) = path_within_this_site(&raw)
+                && link_has_docs_segment(path)
+            {
+                if tracing {
+                    tracer.record(
+                        src,
+                        "  `docs` is never a URL segment: a subsite's docs/ IS its mount \
+                         point → BROKEN",
+                    );
+                }
+                broken_links.push(BrokenLink {
+                    from: src.clone(),
+                    link: strip_fragment(&raw).to_string(),
+                    help_refs: src_help_refs.clone(),
+                });
+                continue;
+            }
+
+            let Some(Link { target: link }) = normalised else {
+                continue;
+            };
+
+            // Filenames are mandated lower-case: a mixed-case link is broken on the
+            // case-sensitive production server even if it resolves on a case-insensitive
+            // developer filesystem.
             if link_has_mixed_case(&link) {
                 if tracing {
                     tracer.record(src, "  mixed-case → BROKEN (lower-case is mandated)");
@@ -1192,328 +1297,43 @@ fn analyse_links(
                 continue;
             }
 
-            // 0b) MkDocs rewrites a `.md` link only when it resolves source-relative
-            // within the merged monorepo docs tree (each subsite's docs/ mounted at
-            // <merged>/<subsite>/). If it doesn't, the literal `.md` href is left in
-            // place and 404s on the directory-URL site. Bare/directory-style links are
-            // served as real URLs (resolved by the browser), so this gate only applies
-            // to links the author wrote with an explicit `.md`.
-            if had_md {
-                let outcome = resolve_md_link_merged(src, &link, files_set, subsite_map);
-                match outcome.resolved() {
-                    Some(target) => {
-                        if tracing {
-                            tracer.record(src, format!("  .md merged-tree: {}", outcome.reason()));
-                        }
-                        referenced.insert(target.clone());
-                    }
-                    None => {
-                        if tracing {
-                            tracer.record(
-                                src,
-                                format!("  .md merged-tree: {} → BROKEN", outcome.reason()),
-                            );
-                        }
-                        broken_links.push(BrokenLink {
-                            from: src.clone(),
-                            link: link.clone(),
-                            help_refs: src_help_refs.clone(),
-                        });
-                    }
-                }
-                continue;
-            }
-
-            // 1) Try nav-based resolution
-            if let Some(target) = resolve_link(src, &link, link_maps) {
-                if tracing {
-                    tracer.record(src, format!("  resolved via nav → {}", rel(&target)));
-                }
-                referenced.insert(target);
-                continue;
-            }
-
-            // 2) Try URL-space resolution (handles cross-subsite links and sibling files)
-            // Try both page-as-directory model (how browsers resolve) and parent-dir model
-            let url_candidates = resolve_link_via_url_space(src, &link, mkdocs_dir, subsite_map);
-            let mut url_resolved = false;
-            for candidate in url_candidates {
-                if let Some(resolved) = check_with_index_fallback(&candidate, files_set) {
+            match mkdocs_rewrite(&page, &link, mkdocs_dir, mounts, files_set) {
+                Rewrite::Rewritten(target) => {
                     if tracing {
-                        tracer.record(
-                            src,
-                            format!("  resolved via url-space → {}", rel(&resolved)),
-                        );
+                        tracer.record(src, format!("  MkDocs rewrites it → {}", rel(&target)));
                     }
-                    referenced.insert(resolved);
-                    url_resolved = true;
-                    break;
-                }
-            }
-            if url_resolved {
-                continue;
-            }
-
-            // 3) Try include directories using rendered URL path
-            if let Some(rendered) = rendered_url_for_link(src, &link, link_maps) {
-                // same-doc-root guess (if path contains /docs/)
-                if let Some(doc_root) = docs_root_for(src) {
-                    let candidate = doc_root
-                        .join("docs")
-                        .join(&rendered)
-                        .with_extension("md")
-                        .components()
-                        .collect::<PathBuf>();
-                    if let Some(resolved) = check_with_index_fallback(&candidate, files_set) {
-                        if tracing {
-                            tracer.record(
-                                src,
-                                format!("  resolved via doc root → {}", rel(&resolved)),
-                            );
-                        }
-                        referenced.insert(resolved);
-                        continue;
-                    }
-                }
-
-                let mut hit = false;
-                for dir in include_dirs {
-                    let candidate = dir
-                        .join("docs")
-                        .join(&rendered)
-                        .with_extension("md")
-                        .components()
-                        .collect::<PathBuf>();
-                    if let Some(resolved) = check_with_index_fallback(&candidate, files_set) {
-                        if tracing {
-                            tracer.record(
-                                src,
-                                format!("  resolved via include dir → {}", rel(&resolved)),
-                            );
-                        }
-                        referenced.insert(resolved);
-                        hit = true;
-                        break;
-                    }
-                }
-                if hit {
+                    referenced.insert(target);
                     continue;
                 }
-            }
-
-            // 4) Final fallback: resolve on filesystem relative to source doc root
-            if let Some(fs_candidate) = fs_path_from_link(src, &link)
-                && let Some(resolved) = check_with_index_fallback(&fs_candidate, files_set)
-            {
-                if tracing {
-                    tracer.record(
-                        src,
-                        format!("  resolved via fs fallback → {}", rel(&resolved)),
-                    );
-                }
-                referenced.insert(resolved);
-                continue;
-            }
-
-            // 5) Last resort: plain filesystem relative to source parent
-            if let Some(parent) = src.parent() {
-                let candidate = parent.join(&link).components().collect::<PathBuf>();
-                if let Some(resolved) = check_with_index_fallback(&candidate, files_set) {
+                Rewrite::Verbatim(why) => {
                     if tracing {
-                        tracer.record(
-                            src,
-                            format!("  resolved via parent fallback → {}", rel(&resolved)),
-                        );
+                        tracer.record(src, format!("  href left verbatim: {why}"));
                     }
-                    referenced.insert(resolved);
-                    continue;
                 }
             }
 
-            // Unresolved
-            if tracing {
-                tracer.record(src, "  no strategy resolved it → BROKEN");
+            match serve_url(&page, &link, mkdocs_dir, mounts, files_set) {
+                Served::Page(target) => {
+                    if tracing {
+                        tracer.record(src, format!("  browser resolves it → {}", rel(&target)));
+                    }
+                    referenced.insert(target);
+                }
+                Served::Missing(why) => {
+                    if tracing {
+                        tracer.record(src, format!("  {why} → BROKEN"));
+                    }
+                    broken_links.push(BrokenLink {
+                        from: src.clone(),
+                        link: link.clone(),
+                        help_refs: src_help_refs.clone(),
+                    });
+                }
             }
-            broken_links.push(BrokenLink {
-                from: src.clone(),
-                link: link.clone(),
-                help_refs: src_help_refs.clone(),
-            });
         }
     }
 
     Ok((referenced, broken_links))
-}
-
-fn docs_root_for(path: &Path) -> Option<PathBuf> {
-    for ancestor in path.ancestors() {
-        if let Some(file_name) = ancestor.file_name()
-            && file_name == "docs"
-        {
-            return ancestor.parent().map(|p| p.to_path_buf());
-        }
-    }
-    None
-}
-
-fn fs_path_from_link(src: &Path, link: &str) -> Option<PathBuf> {
-    let link_path = Path::new(link);
-    if link_path.is_absolute() {
-        let doc_root = docs_root_for(src)?;
-        return Some(
-            doc_root
-                .join("docs")
-                .join(link_path.strip_prefix("/").unwrap_or(link_path))
-                .components()
-                .collect::<PathBuf>(),
-        );
-    }
-
-    let base = src.parent()?;
-    Some(base.join(link_path).components().collect::<PathBuf>())
-}
-
-/// Resolve a relative link in URL space, then map back to filesystem.
-/// Returns multiple candidates because MkDocs supports two resolution models:
-/// 1. Page-as-directory (browser behavior): ../sibling from dir/page/ -> dir/sibling/
-/// 2. Filesystem-relative: ../sibling from dir/page.md -> sibling.md (at parent level)
-///
-/// Example (cross-subsite):
-///   src: /base/release-notes/docs/new-enhanced.md
-///   link: ../../programming-reference-guide/intro/foo.md
-///
-///   URL space: release-notes/new-enhanced + ../../programming-reference-guide/intro/foo
-///            = programming-reference-guide/intro/foo
-///
-///   Filesystem: /base/programming-reference-guide/docs/intro/foo.md
-///
-/// Example (sibling via page-as-directory):
-///   src: /base/guide/docs/config/aplan-output.md
-///   link: ../aplan-editor.md
-///
-///   URL space (page-as-dir): guide/config/aplan-output + ../aplan-editor
-///                          = guide/config/aplan-editor
-///
-///   Filesystem: /base/guide/docs/config/aplan-editor.md
-fn resolve_link_via_url_space(
-    src: &Path,
-    link: &str,
-    monorepo_root: &Path,
-    subsite_map: &HashMap<String, PathBuf>,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-
-    // Find the docs/ directory containing src
-    let Some(docs_dir) = src
-        .ancestors()
-        .find(|a| a.file_name() == Some("docs".as_ref()))
-    else {
-        return candidates;
-    };
-    let Some(subsite_dir) = docs_dir.parent() else {
-        return candidates;
-    };
-
-    // Compute source's URL: subsite_name + path_within_docs (minus .md)
-    let Some(subsite_name) = subsite_dir.file_name().and_then(|s| s.to_str()) else {
-        return candidates;
-    };
-    let Ok(path_within_docs) = src.strip_prefix(docs_dir) else {
-        return candidates;
-    };
-    let src_url_path = Path::new(subsite_name)
-        .join(path_within_docs)
-        .with_extension("");
-
-    let link_path = Path::new(link).with_extension("");
-
-    // Try both resolution models for relative links
-    let base_paths: Vec<&Path> = if link.starts_with('/') {
-        vec![] // Absolute links don't need multiple bases
-    } else {
-        // 1. Page-as-directory model (browser behavior)
-        // 2. Parent-directory model (filesystem-like)
-        vec![
-            src_url_path.as_path(),
-            src_url_path.parent().unwrap_or(Path::new("")),
-        ]
-    };
-
-    // Handle absolute links
-    if link.starts_with('/') {
-        let resolved = link_path
-            .strip_prefix("/")
-            .unwrap_or(&link_path)
-            .to_path_buf();
-        if let Some(fs_path) = url_to_filesystem(
-            &normalise_url(&resolved),
-            subsite_name,
-            docs_dir,
-            monorepo_root,
-            subsite_map,
-        ) {
-            candidates.push(fs_path);
-        }
-        return candidates;
-    }
-
-    // Try each base path
-    for base in base_paths {
-        let resolved_url = base.join(&link_path);
-        let normalized_url = normalise_url(&resolved_url);
-        if normalized_url.is_empty() {
-            continue;
-        }
-
-        if let Some(fs_path) = url_to_filesystem(
-            &normalized_url,
-            subsite_name,
-            docs_dir,
-            monorepo_root,
-            subsite_map,
-        ) && !candidates.contains(&fs_path)
-        {
-            candidates.push(fs_path);
-        }
-    }
-
-    candidates
-}
-
-/// Map a normalized URL path back to a filesystem path
-fn url_to_filesystem(
-    normalized_url: &str,
-    subsite_name: &str,
-    docs_dir: &Path,
-    monorepo_root: &Path,
-    subsite_map: &HashMap<String, PathBuf>,
-) -> Option<PathBuf> {
-    let mut url_parts = normalized_url.split('/');
-    let first_component = url_parts.next()?;
-    let rest: Vec<&str> = url_parts.collect();
-
-    // Resolve the first URL segment to a subsite directory. The monorepo plugin mounts
-    // subsites at their slugified site_name, which may differ from the directory name
-    // (e.g. net-interface-guide → dir dotnet-interface-guide), so consult the
-    // site_name→dir map before falling back to an identically-named directory.
-    let target_subsite_dir = subsite_map.get(first_component).cloned().or_else(|| {
-        let dir = monorepo_root.join(first_component);
-        dir.join("docs").is_dir().then_some(dir)
-    });
-
-    let fs_path = match target_subsite_dir {
-        Some(dir) if first_component != subsite_name => {
-            // Cross-subsite link: insert docs/ after the target subsite
-            rest.iter()
-                .fold(dir.join("docs"), |acc, part| acc.join(part))
-        }
-        _ => {
-            // Same subsite: the resolved URL path is relative to source's docs/
-            docs_dir.join(normalized_url.trim_start_matches(&format!("{}/", subsite_name)))
-        }
-    };
-
-    Some(fs_path.with_extension("md").components().collect())
 }
 
 pub fn collect_pages(
@@ -2033,7 +1853,7 @@ nav:
     }
 
     #[test]
-    fn test_build_link_maps_with_include_and_resolution() {
+    fn test_merged_page_and_include_resolution() {
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
         let root_docs = root.join("docs");
@@ -2073,28 +1893,53 @@ nav:
             }),
         ];
 
-        let maps = build_link_maps(&nav, root).unwrap();
-        let keys: Vec<String> = maps.url_to_src.keys().cloned().collect();
-        assert!(
-            keys.contains(&"release-notes/child".to_string()),
-            "keys: {:?}",
-            keys
-        );
+        let mounts = build_subsite_mounts(&nav, root);
         assert_eq!(
-            maps.url_to_src.get("a").unwrap(),
-            &root.join("docs").join("a.md")
-        );
-        assert_eq!(
-            maps.url_to_src.get("release-notes/child").unwrap(),
-            &inc_dir.join("docs").join("child.md")
+            mounts.slug_to_dir.get("release-notes"),
+            Some(&inc_dir),
+            "the include should mount at its site_name slug: {:?}",
+            mounts.slug_to_dir
         );
 
+        // The root mkdocs.yml's own docs/ IS the merged root, so its pages carry no mount
+        // prefix; a subsite page is prefixed with the mount.
         let from_src = root_docs.join("dir").join("b.md");
-        let target = resolve_link(&from_src, "../a.md", &maps).unwrap();
-        assert_eq!(target, root_docs.join("a.md"));
+        let page = merged_page(&from_src, root, &mounts).unwrap();
+        assert_eq!(page.src_uri, "dir/b.md");
+        assert_eq!(page.url_dir, "dir/b");
+        let child = merged_page(&inc_dir.join("docs").join("child.md"), root, &mounts).unwrap();
+        assert_eq!(child.src_uri, "release-notes/child.md");
 
-        let target2 = resolve_link(&from_src, "/release-notes/child.md", &maps).unwrap();
-        assert_eq!(target2, inc_dir.join("docs").join("child.md"));
+        let files_set: HashSet<PathBuf> = find_markdown(vec![root]).unwrap().into_iter().collect();
+        let rewritten = |link: &str| match mkdocs_rewrite(&page, link, root, &mounts, &files_set) {
+            Rewrite::Rewritten(target) => Some(target),
+            Rewrite::Verbatim(_) => None,
+        };
+        let served = |link: &str| match serve_url(&page, link, root, &mounts, &files_set) {
+            Served::Page(target) => Some(target),
+            Served::Missing(_) => None,
+        };
+
+        // A `.md` link is resolved source-relative, so from dir/b.md a single `../` reaches
+        // the root-level a.md and MkDocs rewrites the href.
+        assert_eq!(rewritten("../a.md"), Some(root_docs.join("a.md")));
+        // One `../` too many escapes the merged root, so the `.md` href is left verbatim —
+        // and no `.md` URL is ever served, so it is broken either way.
+        assert_eq!(rewritten("../../a.md"), None);
+        assert_eq!(served("../../a.md"), None);
+
+        // An extensionless link is never rewritten; the browser resolves it from the page's
+        // own directory URL (dir/b/), so it needs one `../` MORE than the `.md` form.
+        assert_eq!(rewritten("../a"), None);
+        assert_eq!(served("../a"), None);
+        assert_eq!(served("../../a"), Some(root_docs.join("a.md")));
+
+        // Site-absolute hrefs are never rewritten either, so they must name a served URL.
+        assert_eq!(
+            served("/release-notes/child/"),
+            Some(inc_dir.join("docs").join("child.md"))
+        );
+        assert_eq!(served("/release-notes/child.md"), None);
     }
 
     #[test]
@@ -2142,7 +1987,9 @@ nav:
         let links = normalise_links(extract_links(
             &fs::read_to_string(docs.join("a.md")).unwrap(),
         ));
-        assert_eq!(links, vec!["missing.md"]);
+        // The link is kept exactly as authored — no `.md` is invented, because whether the
+        // author wrote one decides how MkDocs resolves it.
+        assert_eq!(links, vec!["missing"]);
 
         let files_set: HashSet<PathBuf> = files.iter().cloned().collect();
         let file_contents: Vec<(PathBuf, String)> = files
@@ -2150,23 +1997,12 @@ nav:
             .map(|p| fs::read_to_string(p).map(|c| (p.clone(), c)))
             .collect::<io::Result<_>>()
             .unwrap();
-        let link_maps = build_link_maps(
-            &[NavItem::Page({
-                let mut m = HashMap::new();
-                m.insert("A".to_string(), "a.md".to_string());
-                m
-            })],
-            root,
-        )
-        .unwrap();
         let (_refd, broken_direct) = analyse_links(
             &file_contents,
             &files_set,
             root,
-            &[],
-            &link_maps,
             &HashMap::new(),
-            &HashMap::new(),
+            &SubsiteMounts::default(),
             &mut Tracer::new(&[]),
         )
         .unwrap();
@@ -2175,7 +2011,7 @@ nav:
         let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
         assert_eq!(result.broken_links.len(), 1, "{:?}", result.broken_links);
         assert_eq!(result.broken_links[0].from, docs.join("a.md"));
-        assert_eq!(result.broken_links[0].link, "missing.md");
+        assert_eq!(result.broken_links[0].link, "missing");
     }
 
     #[test]
@@ -2184,9 +2020,11 @@ nav:
         let root = temp_dir.path();
         let docs = root.join("docs").join("primitive-operators");
         fs::create_dir_all(&docs).unwrap();
+        // From primitive-operators/beside/ (directory URL), ../../operator-syntax
+        // goes up to docs root then to operator-syntax — the correct path.
         fs::write(
             docs.join("beside.md"),
-            "see [Function Composition](../operator-syntax#function-composition)",
+            "see [Function Composition](../../operator-syntax#function-composition)",
         )
         .unwrap();
         fs::write(
@@ -2212,9 +2050,11 @@ nav:
         let root = temp_dir.path();
         let docs = root.join("docs").join("primitive-operators");
         fs::create_dir_all(&docs).unwrap();
+        // From primitive-operators/beside/ (directory URL), ../../operator-syntax
+        // goes up to docs root then to operator-syntax.
         fs::write(
             docs.join("beside.md"),
-            "see [Function Composition](../operator-syntax#function-composition)",
+            "see [Function Composition](../../operator-syntax#function-composition)",
         )
         .unwrap();
         // target exists on filesystem but is not in nav
@@ -2493,8 +2333,11 @@ nav:
     }
 
     #[test]
-    fn test_link_to_directory_with_index_resolves() {
-        // When linking to `foo.md` but `foo/index.md` exists, it should resolve
+    fn test_md_link_to_directory_index_is_broken() {
+        // A `.md` link is matched against source paths *exactly*: `foo.md` does not match
+        // `foo/index.md`. MkDocs looks up only the one normalised candidate, so this link
+        // is left verbatim and 404s — the `index.md` guess in `_possible_target_uris` only
+        // feeds its "Did you mean" warning.
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
 
@@ -2505,8 +2348,6 @@ nav:
         fs::create_dir_all(&ravel_dir).unwrap();
 
         // Source file links to ravel.md, but ravel is a directory with index.md.
-        // The link stays within the subsite (source-relative), so the `.md` is valid
-        // and MkDocs rewrites it to the rendered `ravel/` URL.
         fs::write(
             intro.join("structuring.md"),
             "see [Ravel](../../primitive-functions/ravel.md)",
@@ -2535,6 +2376,25 @@ nav:
         fs::write(root.join("mkdocs.yml"), root_mkdocs).unwrap();
         fs::write(root.join("help_urls.h"), "").unwrap();
 
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert_eq!(result.broken_links.len(), 1, "{:?}", result.broken_links);
+
+        // Naming index.md explicitly is an exact match, so MkDocs rewrites it.
+        fs::write(
+            intro.join("structuring.md"),
+            "see [Ravel](../../primitive-functions/ravel/index.md)",
+        )
+        .unwrap();
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+
+        // So is the extensionless directory URL — resolved by the browser from the page's
+        // own directory, which needs one more `../` than the source-relative form.
+        fs::write(
+            intro.join("structuring.md"),
+            "see [Ravel](../../../primitive-functions/ravel/)",
+        )
+        .unwrap();
         let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
         assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
     }
@@ -2867,7 +2727,7 @@ nav:
         let bad: Vec<&BrokenLink> = result
             .broken_links
             .iter()
-            .filter(|b| b.link == "nonexistent.md")
+            .filter(|b| b.link == "nonexistent")
             .collect();
         assert_eq!(
             bad.len(),
@@ -2889,7 +2749,11 @@ nav:
         let root = temp.path();
         let docs = root.join("guide").join("docs");
         fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("page.md"), "[bad](nonexistent) and [ok](other)").unwrap();
+        fs::write(
+            docs.join("page.md"),
+            "[bad](nonexistent.md) and [ok](other.md)",
+        )
+        .unwrap();
         fs::write(docs.join("other.md"), "# Other").unwrap();
         fs::write(docs.join("orphan.md"), "not linked from anywhere").unwrap();
         fs::write(
@@ -2917,7 +2781,7 @@ nav:
         assert!(t.contains("analysed       : true"), "{t}");
         assert!(t.contains("LINK  nonexistent.md"), "{t}");
         assert!(t.contains("BROKEN"), "{t}");
-        assert!(t.contains("resolved via"), "{t}"); // the [ok](other) link
+        assert!(t.contains("MkDocs rewrites it"), "{t}"); // the [ok](other.md) link
 
         // Orphan file: on disk but never reached, so its links are never checked.
         assert!(t.contains("FILE guide/docs/orphan.md"), "{t}");
@@ -2934,8 +2798,11 @@ nav:
     }
 
     #[test]
-    fn test_absolute_link_resolves() {
-        // Absolute links (starting with /) resolve from site root
+    fn test_absolute_link_is_not_rewritten() {
+        // MkDocs leaves a site-absolute href exactly as written
+        // (`validation.links.absolute_links` defaults to that), so it has to name a URL the
+        // site actually serves. `/guide/index.md` does not: pages are served as
+        // directories, and no `.md` URL exists.
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
 
@@ -2943,8 +2810,12 @@ nav:
         let nested = guide_docs.join("nested").join("deep");
         fs::create_dir_all(&nested).unwrap();
 
-        // Deep nested file links to root-level page with absolute path
-        fs::write(nested.join("page.md"), "see [Home](/guide/index.md)").unwrap();
+        // Deep nested file links to the subsite's home page with an absolute path.
+        fs::write(
+            nested.join("page.md"),
+            "see [Home](/guide/index.md) and [Home again](/guide/)",
+        )
+        .unwrap();
         fs::write(guide_docs.join("index.md"), "# Home").unwrap();
 
         let mkdocs = r#"
@@ -2964,12 +2835,22 @@ nav:
         fs::write(root.join("help_urls.h"), "").unwrap();
 
         let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
-        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+        let broken: Vec<&str> = result
+            .broken_links
+            .iter()
+            .map(|b| b.link.as_str())
+            .collect();
+        assert_eq!(
+            broken,
+            vec!["/guide/index.md"],
+            "the `.md` form is broken, the directory form resolves"
+        );
     }
 
     #[test]
     fn test_link_without_extension_resolves() {
-        // Links without .md extension should resolve (MkDocs supports this)
+        // Links without .md extension resolve via MkDocs link rewriting only when
+        // the path is correct for the page-as-directory URL model.
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
 
@@ -2978,7 +2859,7 @@ nav:
 
         fs::write(
             docs.join("source.md"),
-            "see [Target](target)", // no .md extension
+            "see [Target](../target)", // from source/ go up to guide/ then to target
         )
         .unwrap();
         fs::write(docs.join("target.md"), "# Target").unwrap();
@@ -3003,7 +2884,8 @@ nav:
 
     #[test]
     fn test_link_with_trailing_slash_resolves() {
-        // Links with trailing slash (directory-style) should resolve
+        // Links with trailing slash (directory-style) resolve via the same
+        // page-as-directory model.
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
 
@@ -3012,7 +2894,7 @@ nav:
 
         fs::write(
             docs.join("source.md"),
-            "see [Target](target/)", // trailing slash
+            "see [Target](../target/)", // from source/ go up to guide/ then to target/
         )
         .unwrap();
         fs::write(docs.join("target.md"), "# Target").unwrap();
@@ -3039,9 +2921,9 @@ nav:
     fn test_normalise_links_filters_correctly() {
         // Unit test for link normalisation logic
         let links = vec![
-            "page.md".to_string(),                 // already has .md
-            "page".to_string(),                    // needs .md added
-            "dir/page".to_string(),                // needs .md added
+            "page.md".to_string(),                 // explicit .md
+            "page".to_string(),                    // extensionless
+            "dir/page".to_string(),                // extensionless, in a subdirectory
             "page#anchor".to_string(),             // anchor should be stripped
             "page.md#anchor".to_string(),          // anchor should be stripped
             "https://example.com".to_string(),     // external, should be dropped
@@ -3053,10 +2935,13 @@ nav:
 
         let normalised = normalise_links(links);
 
+        // Paths are kept exactly as authored: an extension is never invented and a
+        // trailing slash is never trimmed, because both change how MkDocs resolves the
+        // link (see `mkdocs_rewrite`).
         assert!(normalised.contains(&"page.md".to_string()));
-        assert!(normalised.contains(&"page.md".to_string()));
-        assert!(normalised.contains(&"dir/page.md".to_string()));
-        assert!(normalised.contains(&"path/to/dir.md".to_string()));
+        assert!(normalised.contains(&"page".to_string()));
+        assert!(normalised.contains(&"dir/page".to_string()));
+        assert!(normalised.contains(&"path/to/dir/".to_string()));
         assert!(!normalised.iter().any(|l| l.contains('#')));
         assert!(!normalised.iter().any(|l| l.starts_with("http")));
         assert!(!normalised.iter().any(|l| l.starts_with("mailto")));
@@ -3176,5 +3061,363 @@ nav:
             vec!["img/status-window.png"],
             "image ref after HTML heading should be extracted"
         );
+    }
+
+    // Regression tests for the external muffet crawl (docs.dyalog.com-21.0-2026-08-12).
+    // Three patterns were found:
+
+    /// Pattern 1 (28 instances): bare relative link written without the required
+    /// `../` prefix.  e.g. `pp` in `system-functions/csv.md` should be `../pp`
+    /// because csv is served at `system-functions/csv/` and pp lives at
+    /// `system-functions/pp`.
+    #[test]
+    fn test_report_pattern1_bare_relative_missing_dotdot() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let docs = root.join("docs");
+        fs::create_dir_all(docs.join("system-functions")).unwrap();
+        fs::write(docs.join("system-functions").join("csv.md"), "# CSV").unwrap();
+        fs::write(docs.join("system-functions").join("pp.md"), "# PP").unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+
+        let mkdocs = r#"
+nav:
+  - System Functions:
+    - CSV: system-functions/csv.md
+    - PP: system-functions/pp.md
+"#;
+        fs::write(root.join("mkdocs.yml"), mkdocs).unwrap();
+
+        // csv.md body contains bare `pp` — broken because from csv/ it resolves
+        // to system-functions/csv/pp, not system-functions/pp.
+        let csv = docs.join("system-functions").join("csv.md");
+        fs::write(&csv, "[pp](pp)").unwrap();
+
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert!(
+            !result.broken_links.is_empty(),
+            "bare `pp` should be detected as broken"
+        );
+
+        // Fix: use `../pp` which correctly reaches the sibling directory.
+        let fixed = docs.join("system-functions").join("csv.md");
+        fs::write(fixed, "[pp](../pp)").unwrap();
+
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert!(
+            result.broken_links.is_empty(),
+            "`../pp` should resolve correctly: {:?}",
+            result.broken_links
+        );
+    }
+
+    /// Pattern 2 (3 instances): the link spells out the subsite's *directory* name where
+    /// the site is mounted at the slug of its `site_name`. The directory plainly exists on
+    /// disk with the target file in it, so resolving such a link on the filesystem — as
+    /// ghost used to — hid three real broken links.
+    #[test]
+    fn test_report_pattern2_directory_name_is_not_a_mount() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        // Directory `dotnet-framework-interface-guide`, mounted at
+        // `net-framework-interface-guide` (the slug of its site_name).
+        let framework = root.join("dotnet-framework-interface-guide");
+        fs::create_dir_all(framework.join("docs").join("implementation-details")).unwrap();
+        fs::write(
+            framework
+                .join("docs")
+                .join("implementation-details")
+                .join("isolation-mode.md"),
+            "# Isolation Mode",
+        )
+        .unwrap();
+        fs::write(
+            framework.join("mkdocs.yml"),
+            "site_name: .NET Framework Interface Guide\nnav:\n  - Isolation: implementation-details/isolation-mode.md\n",
+        )
+        .unwrap();
+
+        let guide = root.join("windows-guide");
+        fs::create_dir_all(guide.join("docs")).unwrap();
+        fs::write(
+            guide.join("mkdocs.yml"),
+            "site_name: Windows Guide\nnav:\n  - Runtime: runtime.md\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - F: '!include ./dotnet-framework-interface-guide/mkdocs.yml'\n  - W: '!include ./windows-guide/mkdocs.yml'\n",
+        )
+        .unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+
+        let runtime = guide.join("docs").join("runtime.md");
+        let audit_now = || audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+
+        // As authored in the real docs: the directory name, which is not a URL segment.
+        fs::write(
+            &runtime,
+            "see [Isolation](../../dotnet-framework-interface-guide/implementation-details/isolation-mode)",
+        )
+        .unwrap();
+        let result = audit_now();
+        assert_eq!(result.broken_links.len(), 1, "{:?}", result.broken_links);
+
+        // The mount point is the site_name slug.
+        fs::write(
+            &runtime,
+            "see [Isolation](../../net-framework-interface-guide/implementation-details/isolation-mode/)",
+        )
+        .unwrap();
+        let result = audit_now();
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    }
+
+    /// Pattern 3 (1 instance): a `docs` segment in the link path. Each subsite's `docs/`
+    /// directory is its content root — the plugin mounts its *contents* at `<mount>/` — so
+    /// `docs` can never appear in a served URL, and a link containing one is a fault
+    /// outright rather than a link that happens to miss. The audit's actual instance is
+    /// written as a fully-qualified URL back to the published site, so the rule has to
+    /// apply to those too.
+    #[test]
+    fn test_report_pattern3_docs_segment_is_a_fault() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let docs = root.join("docs");
+        fs::create_dir_all(docs.join("getting-started")).unwrap();
+        fs::write(docs.join("getting-started").join("intro.md"), "# Intro").unwrap();
+        fs::write(
+            docs.join("getting-started").join("quickstart.md"),
+            "# Quickstart",
+        )
+        .unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+
+        let mkdocs = r#"
+nav:
+  - Getting Started:
+    - Intro: getting-started/intro.md
+    - Quickstart: getting-started/quickstart.md
+"#;
+        fs::write(root.join("mkdocs.yml"), mkdocs).unwrap();
+
+        let quickstart = docs.join("getting-started").join("quickstart.md");
+        let broken = || {
+            let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+            result
+                .broken_links
+                .iter()
+                .map(|b| b.link.clone())
+                .collect::<Vec<String>>()
+        };
+
+        // Relative form.
+        fs::write(&quickstart, "[link](../docs/getting-started/intro.md)").unwrap();
+        assert_eq!(broken(), vec!["../docs/getting-started/intro.md"]);
+
+        // As the audit found it: a fully-qualified URL back to the published site, with the
+        // fragment trimmed but the URL otherwise reported as authored.
+        fs::write(
+            &quickstart,
+            "[link](https://docs.dyalog.com/21.0/windows-guide/docs/configuration-parameters/layout-file/#x)",
+        )
+        .unwrap();
+        assert_eq!(
+            broken(),
+            vec![
+                "https://docs.dyalog.com/21.0/windows-guide/docs/configuration-parameters/layout-file/"
+            ]
+        );
+
+        // Same fault, site-absolute.
+        fs::write(&quickstart, "[link](/windows-guide/docs/layout-file/)").unwrap();
+        assert_eq!(broken(), vec!["/windows-guide/docs/layout-file/"]);
+
+        // Another site's `/docs/` path is its own business, and a fully-qualified link to
+        // this site that gets the path right is left alone — ghost cannot verify those
+        // (it is not told the deployed version prefix), but it must not invent faults.
+        fs::write(
+            &quickstart,
+            "[a](https://example.com/docs/getting-started/) and \
+             [b](https://docs.dyalog.com/21.0/windows-guide/configuration-parameters/layout-file/)",
+        )
+        .unwrap();
+        assert!(broken().is_empty(), "{:?}", broken());
+
+        // `docs` must match a whole segment, not merely appear in one.
+        fs::write(
+            &quickstart,
+            "[link](../getting-started/intro.md) and [assets](../docs-assets/style/)",
+        )
+        .unwrap();
+        assert_eq!(
+            broken(),
+            vec!["../docs-assets/style/"],
+            "only the missing page"
+        );
+    }
+
+    /// An index page is served at its own directory (`foo/index.md` → `foo/`), one level
+    /// shallower than a normal page, so its relative links start one level higher up.
+    /// Resolving them from `foo/index/` reported three valid links in the real docs broken.
+    #[test]
+    fn test_index_page_links_resolve_from_its_own_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        let interfaces = root.join("interface-guide");
+        fs::create_dir_all(interfaces.join("docs").join("dde")).unwrap();
+        fs::write(
+            interfaces.join("mkdocs.yml"),
+            "site_name: Interface Guide\nnav:\n  - Home: index.md\n  - DDE: dde/introduction.md\n",
+        )
+        .unwrap();
+
+        let objects = root.join("object-reference");
+        fs::create_dir_all(objects.join("docs")).unwrap();
+        fs::write(objects.join("docs").join("index.md"), "# Object Reference").unwrap();
+        fs::write(
+            objects.join("mkdocs.yml"),
+            "site_name: Object Reference\nnav:\n  - Home: index.md\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - I: '!include ./interface-guide/mkdocs.yml'\n  - O: '!include ./object-reference/mkdocs.yml'\n",
+        )
+        .unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+
+        let index = interfaces.join("docs").join("index.md");
+        let deep = interfaces.join("docs").join("dde").join("introduction.md");
+        fs::write(&deep, "# DDE").unwrap();
+        let audit_now = || audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+
+        // From the subsite home page, served at `interface-guide/`, a single `../` reaches
+        // the merged root — exactly as authored in the real docs.
+        fs::write(&index, "see [Object Reference](../object-reference/)").unwrap();
+        assert!(audit_now().broken_links.is_empty(), "{:?}", audit_now());
+
+        // Two would climb out of the site altogether.
+        fs::write(&index, "see [Object Reference](../../object-reference/)").unwrap();
+        assert_eq!(audit_now().broken_links.len(), 1);
+
+        // A normal page two levels down needs three, so the same link text is not portable
+        // between an index page and its neighbours.
+        fs::write(&index, "# Home").unwrap();
+        fs::write(&deep, "see [Object Reference](../../../object-reference/)").unwrap();
+        assert!(audit_now().broken_links.is_empty(), "{:?}", audit_now());
+        fs::write(&deep, "see [Object Reference](../../object-reference/)").unwrap();
+        assert_eq!(audit_now().broken_links.len(), 1);
+    }
+
+    /// `normpath` drops a trailing slash, so `index.md/#frag` matches the source file
+    /// `index.md` exactly and MkDocs rewrites it — verified live, where the page emits
+    /// `href=../#IdentityElements`. Treating it as an extensionless link instead reported
+    /// two valid links as broken.
+    #[test]
+    fn test_md_link_with_trailing_slash_is_rewritten() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let reduce = root.join("docs").join("reduce");
+        fs::create_dir_all(&reduce).unwrap();
+        fs::write(reduce.join("index.md"), "# Reduce").unwrap();
+        fs::write(
+            reduce.join("reduce-n-wise.md"),
+            "see [Identity Elements](index.md/#IdentityElements)",
+        )
+        .unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - Reduce: reduce/index.md\n  - N-wise: reduce/reduce-n-wise.md\n",
+        )
+        .unwrap();
+
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    }
+
+    /// A raw HTML block on the line immediately before a fenced code block makes
+    /// pulldown_cmark misparse the rest of the file, which silently hid 94 links across 28
+    /// files in the real docs — links that were therefore never checked at all.
+    #[test]
+    fn test_links_after_html_block_abutting_fence_are_checked() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let docs = root.join("docs").join("primitive-functions");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("floor.md"), "# Floor").unwrap();
+
+        // Mirrors ceiling.md: an <h2> block, then a fence whose body contains a
+        // whitespace-only line, then the links.
+        let ceiling = "# Ceiling\n\n<h2 class=\"example\">Examples</h2>\n```apl\n      ⌈¯2.3\n¯2\n \n      ⌈1.2\n2\n```\n\nsee [Floor](../../primitive-functions/floor/) and [Nope](../../nope)\n";
+        fs::write(docs.join("ceiling.md"), ceiling).unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - Ceiling: primitive-functions/ceiling.md\n  - Floor: primitive-functions/floor.md\n",
+        )
+        .unwrap();
+
+        let extracted = extract_links(&fs::read_to_string(docs.join("ceiling.md")).unwrap());
+        assert!(
+            extracted.contains(&"../../primitive-functions/floor/".to_string()),
+            "the link after the fence must be found: {extracted:?}"
+        );
+
+        // The good link resolves, the bad one is reported — and reported once, not twice.
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        let broken: Vec<&str> = result
+            .broken_links
+            .iter()
+            .map(|b| b.link.as_str())
+            .collect();
+        assert_eq!(broken, vec!["../../nope"], "{:?}", result.broken_links);
+    }
+
+    /// A fence opened mid-line is not a fence, so the next line-initial ``` looks like an
+    /// opener and would otherwise swallow the remainder of the file.
+    #[test]
+    fn test_unterminated_fence_does_not_swallow_later_links() {
+        let markdown = "text with an inline fence:<br />```nonAPL\nC:\\Program Files\\...\n```\n\nsee [Threading](implementation-details/threading.md)\n";
+        let links = extract_links(markdown);
+        assert_eq!(
+            links,
+            vec!["implementation-details/threading.md"],
+            "{links:?}"
+        );
+    }
+
+    /// The server collapses repeated slashes and serves the page regardless (verified:
+    /// `/21.0//object-reference/…` returns 200), so a stray `//` is untidy rather than
+    /// broken — but the `../` count still has to be right.
+    #[test]
+    fn test_repeated_slashes_are_collapsed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let docs = root.join("docs");
+        fs::create_dir_all(docs.join("threads")).unwrap();
+        fs::create_dir_all(docs.join("objects")).unwrap();
+        fs::write(docs.join("objects").join("event.md"), "# Event").unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - Multi: threads/multi.md\n  - Event: objects/event.md\n",
+        )
+        .unwrap();
+
+        let multi = docs.join("threads").join("multi.md");
+        let audit_now = || audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+
+        fs::write(&multi, "see [Event](../..//objects/event/)").unwrap();
+        assert!(audit_now().broken_links.is_empty(), "{:?}", audit_now());
+
+        // One `../` short: the double slash does not make up the difference.
+        fs::write(&multi, "see [Event](..//objects/event/)").unwrap();
+        assert_eq!(audit_now().broken_links.len(), 1);
     }
 }

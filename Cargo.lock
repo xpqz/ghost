@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argh",
  "ghost-lib",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs 5.0.1",
  "ghost-lib",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-lib"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pulldown-cmark",
  "regex",

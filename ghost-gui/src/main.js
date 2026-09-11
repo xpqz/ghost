@@ -25,6 +25,7 @@ const optGhost = document.getElementById('opt-ghost');
 const optHelpMissing = document.getElementById('opt-help-missing');
 const optBrokenLinks = document.getElementById('opt-broken-links');
 const optBrokenAnchors = document.getElementById('opt-broken-anchors');
+const optNonMdLinks = document.getElementById('opt-non-md-links');
 const optMissingImages = document.getElementById('opt-missing-images');
 const optOrphanImages = document.getElementById('opt-orphan-images');
 const optFootnotes = document.getElementById('opt-footnotes');
@@ -52,7 +53,7 @@ const searchCaseSensitiveCheck = document.getElementById('search-case-sensitive'
 const searchContextSelect = document.getElementById('search-context');
 
 // Report type checkboxes (not including summary) - audit tab only
-const reportCheckboxes = [optNavMissing, optGhost, optHelpMissing, optBrokenLinks, optBrokenAnchors, optMissingImages, optOrphanImages];
+const reportCheckboxes = [optNavMissing, optGhost, optHelpMissing, optBrokenLinks, optBrokenAnchors, optNonMdLinks, optMissingImages, optOrphanImages];
 
 // Checkbox logic: summary and report types are mutually exclusive
 optSummary.addEventListener('change', () => {
@@ -212,6 +213,7 @@ runAuditBtn.addEventListener('click', async () => {
         help_missing: optHelpMissing.checked,
         broken_links: optBrokenLinks.checked,
         broken_anchors: optBrokenAnchors.checked,
+        non_md_links: optNonMdLinks.checked,
         missing_images: optMissingImages.checked,
         orphan_images: optOrphanImages.checked,
         footnotes: optFootnotes.checked,
@@ -269,6 +271,8 @@ function displayCounts(counts) {
     { key: 'help_missing', label: 'Help Missing', checkbox: optHelpMissing },
     { key: 'broken_links', label: 'Broken Links', checkbox: optBrokenLinks },
     { key: 'broken_anchors', label: 'Broken Anchors', checkbox: optBrokenAnchors },
+    // Opt-in report: not computed in "show all" mode, so its tile appears only when ticked.
+    { key: 'non_md_links', label: 'Non-.md Links', checkbox: optNonMdLinks, optIn: true },
     { key: 'missing_images', label: 'Missing Images', checkbox: optMissingImages },
     { key: 'orphan_images', label: 'Orphan Images', checkbox: optOrphanImages },
   ];
@@ -278,7 +282,7 @@ function displayCounts(counts) {
 
   const visibleItems = anySpecificSelected
     ? items.filter(item => item.checkbox.checked)
-    : items; // Show all when in summary mode
+    : items.filter(item => !item.optIn); // Show all when in summary mode
 
   const isClickable = visibleItems.length > 1;
 
@@ -353,6 +357,11 @@ function displayRichOutput(items, counts, summaryOnly) {
   // Broken anchors - the page resolves, the #fragment on it does not
   if (items.broken_anchors && items.broken_anchors.length > 0) {
     html += renderBrokenAnchorsSection('Broken anchors', items.broken_anchors, 'broken_anchors');
+  }
+
+  // Non-.md links - they work, but only because the browser resolves them
+  if (items.non_md_links && items.non_md_links.length > 0) {
+    html += renderNonMdLinksSection('Non-.md links', items.non_md_links, 'non_md_links');
   }
 
   // Missing images
@@ -461,6 +470,20 @@ function renderBrokenAnchorsSection(title, anchors, sectionKey) {
   return `
     <div class="issue-section" data-section="${sectionKey}">
       <h3>${escapeHtml(title)} (${anchors.length})</h3>
+      <ul class="issue-list">${listItems}</ul>
+    </div>
+  `;
+}
+
+function renderNonMdLinksSection(title, links, sectionKey) {
+  const listItems = links.map(l => {
+    const target = `<span class="issue-target">${escapeHtml(l.link)}</span> <em title="Lands on ${escapeHtml(l.target)}">(write ${escapeHtml(l.suggestion)})</em>`;
+    return `<li class="issue-item">${helpMarker(l.help_refs)}<a class="file-link" data-path="${escapeHtml(l.from)}" title="Open in editor">${escapeHtml(l.from)}</a><span class="issue-arrow">-></span>${target}</li>`;
+  }).join('');
+
+  return `
+    <div class="issue-section" data-section="${sectionKey}">
+      <h3>${escapeHtml(title)} (${links.length})</h3>
       <ul class="issue-list">${listItems}</ul>
     </div>
   `;

@@ -84,6 +84,7 @@ pub struct AuditResult {
     pub help_missing: Vec<PathBuf>,
     pub broken_links: Vec<BrokenLink>,
     pub broken_anchors: Vec<BrokenAnchor>,
+    pub non_md_links: Vec<NonMdLink>,
     pub missing_images: Vec<BrokenImage>,
     pub orphan_images: Vec<PathBuf>,
     pub pages_with_footnotes: Vec<PathBuf>,
@@ -118,6 +119,26 @@ pub struct BrokenAnchor {
     pub target: PathBuf,
     /// The fragment that page does not offer.
     pub fragment: String,
+    /// The `HELP_URL(...)` entries that pull in the `from` page, as for `BrokenLink`.
+    pub help_refs: Vec<HelpRef>,
+}
+
+/// A working link that MkDocs neither rewrote nor validated. Its target is not a `.md`
+/// source path (bare `../guide/page`, directory-style `../guide/page/`, or a raw HTML
+/// href), so the href went into the page verbatim and only works because the browser
+/// resolves it onto a served page. A bare form is emitted without the trailing slash the
+/// server wants, so every visit costs a redirect; either form silently breaks when the
+/// target moves, because the build never checks it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NonMdLink {
+    pub from: PathBuf,
+    /// The link as authored, fragment included.
+    pub link: String,
+    /// The page the browser lands on.
+    pub target: PathBuf,
+    /// The same link written as the source-relative `.md` path MkDocs rewrites and
+    /// validates, fragment preserved.
+    pub suggestion: String,
     /// The `HELP_URL(...)` entries that pull in the `from` page, as for `BrokenLink`.
     pub help_refs: Vec<HelpRef>,
 }
@@ -271,6 +292,7 @@ pub fn audit_traced(
     let mut all_referenced: HashSet<PathBuf> = help_files.iter().cloned().collect();
     let mut all_broken_links: Vec<BrokenLink> = Vec::new();
     let mut all_broken_anchors: Vec<BrokenAnchor> = Vec::new();
+    let mut all_non_md_links: Vec<NonMdLink> = Vec::new();
     let mut site = SiteModel {
         monorepo_root: parent,
         files_set: &files_set,
@@ -298,10 +320,12 @@ pub fn audit_traced(
             referenced,
             broken_links,
             broken_anchors,
+            non_md_links,
         } = analyse_links(&file_contents, &mut site, &help_refs, &mut tracer)?;
 
         all_broken_links.extend(broken_links);
         all_broken_anchors.extend(broken_anchors);
+        all_non_md_links.extend(non_md_links);
 
         // Find newly discovered files to scan
         to_scan = referenced
@@ -429,6 +453,7 @@ pub fn audit_traced(
             help_missing,
             broken_links: all_broken_links,
             broken_anchors: all_broken_anchors,
+            non_md_links: all_non_md_links,
             missing_images,
             orphan_images,
             pages_with_footnotes,
@@ -1277,6 +1302,33 @@ fn merged_page(src: &Path, monorepo_root: &Path, mounts: &SubsiteMounts) -> Opti
     Some(MergedPage { src_uri, url_dir })
 }
 
+/// The `.md` link MkDocs would rewrite for a link from `page` to `target`: the target's
+/// merged source URI relative to the page's source directory, fragment preserved. This
+/// is the form `mkdocs_rewrite` accepts, so writing it makes the build validate the link.
+fn md_suggestion(page: &MergedPage, target: &MergedPage, fragment: Option<&str>) -> String {
+    let from: Vec<&str> = page
+        .src_uri
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| dir)
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let to: Vec<&str> = target.src_uri.split('/').collect();
+    let common = from
+        .iter()
+        .zip(&to[..to.len() - 1])
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts: Vec<&str> = vec![".."; from.len() - common];
+    parts.extend(&to[common..]);
+    let mut link = parts.join("/");
+    if let Some(fragment) = fragment {
+        link.push('#');
+        link.push_str(fragment);
+    }
+    link
+}
+
 /// Decide what MkDocs 1.6 does with one of `page`'s links.
 ///
 /// `_RelativePathTreeprocessor.path_to_url` rewrites a link only when
@@ -1527,6 +1579,7 @@ struct LinkFindings {
     referenced: HashSet<PathBuf>,
     broken_links: Vec<BrokenLink>,
     broken_anchors: Vec<BrokenAnchor>,
+    non_md_links: Vec<NonMdLink>,
 }
 
 /// Check every link on every scanned page, and collect the pages they reach.
@@ -1545,6 +1598,7 @@ fn analyse_links(
     let mut referenced = HashSet::new();
     let mut broken_links = Vec::new();
     let mut broken_anchors = Vec::new();
+    let mut non_md_links = Vec::new();
     let (monorepo_root, mounts, files_set) = (site.monorepo_root, site.mounts, site.files_set);
 
     // Render a resolved target relative to the monorepo root (forward slashes) for
@@ -1658,6 +1712,27 @@ fn analyse_links(
                                         format!("  browser resolves it → {}", rel(&target)),
                                     );
                                 }
+                                // It works, but only the browser made it work: MkDocs
+                                // never validated it, and a bare form redirects.
+                                if let Some(target_page) =
+                                    merged_page(&target, monorepo_root, mounts)
+                                {
+                                    let suggestion =
+                                        md_suggestion(&page, &target_page, link_fragment(&raw));
+                                    if tracing {
+                                        tracer.record(
+                                            src,
+                                            format!("  not a .md link → NON-MD LINK (write {suggestion})"),
+                                        );
+                                    }
+                                    non_md_links.push(NonMdLink {
+                                        from: src.clone(),
+                                        link: raw.clone(),
+                                        target: target.clone(),
+                                        suggestion,
+                                        help_refs: src_help_refs.clone(),
+                                    });
+                                }
                                 (target, true)
                             }
                             Served::Missing(why) => {
@@ -1731,6 +1806,7 @@ fn analyse_links(
         referenced,
         broken_links,
         broken_anchors,
+        non_md_links,
     })
 }
 
@@ -3323,6 +3399,152 @@ nav:
 
         let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
         assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    }
+
+    /// Two subsites, with `source.md` in the first linking to `target.md` in the second
+    /// using the given href. Returns the audit result and the two absolute page paths.
+    fn audit_cross_subsite_href(href: &str) -> (AuditResult, PathBuf, PathBuf) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        let ui_docs = root.join("windows-ui-guide").join("docs");
+        fs::create_dir_all(&ui_docs).unwrap();
+        let source = ui_docs.join("source.md");
+        fs::write(&source, format!("see [PCRE]({href}) for syntax")).unwrap();
+        fs::write(
+            root.join("windows-ui-guide").join("mkdocs.yml"),
+            "site_name: Windows UI Guide\nnav:\n  - Source: source.md\n",
+        )
+        .unwrap();
+
+        let lrg_docs = root.join("language-reference-guide").join("docs");
+        fs::create_dir_all(&lrg_docs).unwrap();
+        let target = lrg_docs.join("pcre-specifications.md");
+        fs::write(&target, "# PCRE\n\n## Syntax\n").unwrap();
+        fs::write(
+            root.join("language-reference-guide").join("mkdocs.yml"),
+            "site_name: Language Reference Guide\nnav:\n  - PCRE: pcre-specifications.md\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - UI: '!include ./windows-ui-guide/mkdocs.yml'\n  - Language: '!include ./language-reference-guide/mkdocs.yml'\n",
+        )
+        .unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        (result, normalize_path(&source), normalize_path(&target))
+    }
+
+    /// A bare cross-subsite link works in the browser, so it is not broken, but MkDocs
+    /// never validated it and the server answers it with a redirect. The finding names
+    /// the page it lands on and the `.md` form the author should have written: one
+    /// `../` fewer, because MkDocs resolves from the page's source directory rather
+    /// than from its served directory URL.
+    #[test]
+    fn test_non_md_bare_cross_subsite_link_reported_with_md_suggestion() {
+        let (result, source, target) =
+            audit_cross_subsite_href("../../language-reference-guide/pcre-specifications#syntax");
+
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+        assert!(
+            result.broken_anchors.is_empty(),
+            "{:?}",
+            result.broken_anchors
+        );
+        assert_eq!(
+            result.non_md_links,
+            vec![NonMdLink {
+                from: source,
+                link: "../../language-reference-guide/pcre-specifications#syntax".to_string(),
+                target,
+                suggestion: "../language-reference-guide/pcre-specifications.md#syntax".to_string(),
+                help_refs: vec![],
+            }]
+        );
+    }
+
+    /// The directory-style form redirects nowhere, but it is just as invisible to the
+    /// build as the bare form, so it is reported the same way.
+    #[test]
+    fn test_non_md_trailing_slash_cross_subsite_link_reported() {
+        let (result, _, target) =
+            audit_cross_subsite_href("../../language-reference-guide/pcre-specifications/");
+
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+        assert_eq!(result.non_md_links.len(), 1, "{:?}", result.non_md_links);
+        assert_eq!(result.non_md_links[0].target, target);
+        assert_eq!(
+            result.non_md_links[0].suggestion,
+            "../language-reference-guide/pcre-specifications.md"
+        );
+    }
+
+    /// A link MkDocs rewrites is validated by the build, so it is not a finding. Neither
+    /// is a bare link that resolves nowhere: that one is broken, and is reported as such
+    /// exactly once.
+    #[test]
+    fn test_md_links_and_broken_bare_links_are_not_non_md_findings() {
+        let (result, _, _) =
+            audit_cross_subsite_href("../language-reference-guide/pcre-specifications.md");
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+        assert!(result.non_md_links.is_empty(), "{:?}", result.non_md_links);
+
+        let (result, _, _) =
+            audit_cross_subsite_href("../../language-reference-guide/no-such-page");
+        assert_eq!(result.broken_links.len(), 1, "{:?}", result.broken_links);
+        assert!(result.non_md_links.is_empty(), "{:?}", result.non_md_links);
+    }
+
+    /// Same-subsite links written bare are reported too, including one authored as raw
+    /// HTML: MkDocs does not touch raw HTML at all, so that href can never take the
+    /// `.md` form, but it still costs the reader a redirect and still escapes the build's
+    /// validation. The suggestion is the `.md` path regardless; converting the markup is
+    /// the author's call.
+    #[test]
+    fn test_non_md_same_subsite_markdown_and_raw_html_links_reported() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        let docs = root.join("guide").join("docs");
+        fs::create_dir_all(docs.join("symbols")).unwrap();
+        fs::write(
+            docs.join("symbols").join("language-elements.md"),
+            "<table><tr><td><a href=\"../plus\">+</a></td></tr></table>\n\nSee also [minus](../minus/).\n",
+        )
+        .unwrap();
+        fs::write(docs.join("symbols").join("plus.md"), "# Plus").unwrap();
+        fs::write(docs.join("symbols").join("minus.md"), "# Minus").unwrap();
+        fs::write(
+            root.join("guide").join("mkdocs.yml"),
+            "site_name: Guide\nnav:\n  - Elements: symbols/language-elements.md\n  - Plus: symbols/plus.md\n  - Minus: symbols/minus.md\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("mkdocs.yml"),
+            "nav:\n  - Guide: '!include ./guide/mkdocs.yml'\n",
+        )
+        .unwrap();
+        fs::write(root.join("help_urls.h"), "").unwrap();
+
+        let result = audit(&root.join("mkdocs.yml"), &root.join("help_urls.h")).unwrap();
+        assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+
+        let mut found: Vec<(String, String)> = result
+            .non_md_links
+            .iter()
+            .map(|l| (l.link.clone(), l.suggestion.clone()))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("../minus/".to_string(), "minus.md".to_string()),
+                ("../plus".to_string(), "plus.md".to_string()),
+            ]
+        );
     }
 
     #[test]

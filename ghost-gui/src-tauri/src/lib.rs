@@ -1,6 +1,6 @@
 use ghost_lib::{
-    audit_traced, has_footnotes, has_images, has_links, AuditResult, BrokenAnchor, BrokenImage,
-    BrokenLink, HelpRef, TraceOptions,
+    AuditResult, BrokenAnchor, BrokenImage, BrokenLink, HelpRef, NonMdLink, TraceOptions,
+    audit_traced, has_footnotes, has_images, has_links,
 };
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,9 @@ pub struct AuditOptions {
     pub broken_links: bool,
     #[serde(default)]
     pub broken_anchors: bool,
+    /// Opt-in: never part of the "show all" set, so an unchecked box costs nothing.
+    #[serde(default)]
+    pub non_md_links: bool,
     pub missing_images: bool,
     pub orphan_images: bool,
     pub footnotes: bool,
@@ -50,6 +53,7 @@ pub struct AuditItems {
     pub help_missing: Vec<String>,
     pub broken_links: Vec<BrokenLinkItem>,
     pub broken_anchors: Vec<BrokenAnchorItem>,
+    pub non_md_links: Vec<NonMdLinkItem>,
     pub missing_images: Vec<BrokenImageItem>,
     pub orphan_images: Vec<String>,
     pub footnotes: Vec<String>,
@@ -72,6 +76,17 @@ pub struct BrokenAnchorItem {
     pub link: String,
     /// The fragment the page the link reaches does not define.
     pub fragment: String,
+    pub help_refs: Vec<HelpRef>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NonMdLinkItem {
+    pub from: String,
+    pub link: String,
+    /// The page the link lands on, relative to the monorepo root.
+    pub target: String,
+    /// The `.md` form MkDocs would rewrite and validate.
+    pub suggestion: String,
     pub help_refs: Vec<HelpRef>,
 }
 
@@ -155,6 +170,7 @@ pub struct AuditCounts {
     pub help_missing: usize,
     pub broken_links: usize,
     pub broken_anchors: usize,
+    pub non_md_links: usize,
     pub missing_images: usize,
     pub orphan_images: usize,
     pub footnotes: usize,
@@ -174,13 +190,12 @@ fn relative_path(p: &Path, root: Option<&Path>) -> String {
 }
 
 fn is_excluded(p: &Path, root: Option<&Path>, excluded: &[&str]) -> bool {
-    if let Some(r) = root {
-        if let Ok(rel) = p.strip_prefix(r) {
-            if let Some(first) = rel.components().next() {
-                let subsite = first.as_os_str().to_string_lossy();
-                return excluded.iter().any(|&ex| ex == subsite);
-            }
-        }
+    if let Some(r) = root
+        && let Ok(rel) = p.strip_prefix(r)
+        && let Some(first) = rel.components().next()
+    {
+        let subsite = first.as_os_str().to_string_lossy();
+        return excluded.iter().any(|&ex| ex == subsite);
     }
     false
 }
@@ -222,6 +237,11 @@ fn format_result(
         .iter()
         .filter(|ba| !is_excluded(&ba.from, monorepo_root, &excluded))
         .collect();
+    let non_md_links: Vec<&NonMdLink> = result
+        .non_md_links
+        .iter()
+        .filter(|l| !is_excluded(&l.from, monorepo_root, &excluded))
+        .collect();
     let missing_images: Vec<&BrokenImage> = result
         .missing_images
         .iter()
@@ -254,6 +274,7 @@ fn format_result(
         && !options.help_missing
         && !options.broken_links
         && !options.broken_anchors
+        && !options.non_md_links
         && !options.missing_images
         && !options.orphan_images
         && !options.footnotes
@@ -265,6 +286,7 @@ fn format_result(
     let show_help_missing = show_all || options.help_missing;
     let show_broken_links = show_all || options.broken_links;
     let show_broken_anchors = show_all || options.broken_anchors;
+    let show_non_md_links = options.non_md_links;
     let show_missing_images = show_all || options.missing_images;
     let show_orphan_images = show_all || options.orphan_images;
     let show_footnotes = options.footnotes;
@@ -324,6 +346,17 @@ fn format_result(
             &mut output,
             "Broken anchors",
             &broken_anchors,
+            options.summary,
+            monorepo_root,
+        );
+    }
+
+    if show_non_md_links {
+        counts.non_md_links = non_md_links.len();
+        format_non_md_links_section(
+            &mut output,
+            "Non-.md links",
+            &non_md_links,
             options.summary,
             monorepo_root,
         );
@@ -389,6 +422,7 @@ fn format_result(
         + counts.help_missing
         + counts.broken_links
         + counts.broken_anchors
+        + counts.non_md_links
         + counts.missing_images
         + counts.orphan_images;
 
@@ -439,6 +473,19 @@ fn format_result(
                 link: ba.link.clone(),
                 fragment: ba.fragment.clone(),
                 help_refs: ba.help_refs.clone(),
+            })
+            .collect();
+    }
+
+    if show_non_md_links {
+        items.non_md_links = non_md_links
+            .iter()
+            .map(|l| NonMdLinkItem {
+                from: relative_path(&l.from, monorepo_root),
+                link: l.link.clone(),
+                target: relative_path(&l.target, monorepo_root),
+                suggestion: l.suggestion.clone(),
+                help_refs: l.help_refs.clone(),
             })
             .collect();
     }
@@ -572,6 +619,32 @@ fn format_broken_anchors_section(
     }
 }
 
+fn format_non_md_links_section(
+    output: &mut String,
+    title: &str,
+    items: &[&NonMdLink],
+    summary: bool,
+    monorepo_root: Option<&Path>,
+) {
+    if summary {
+        output.push_str(&format!("{}: {}\n", title, items.len()));
+    } else {
+        output.push_str(&format!("\n{}:\n", title));
+        if items.is_empty() {
+            output.push_str("  (none)\n");
+        } else {
+            for l in items {
+                output.push_str(&format!(
+                    "  {} -> {} (write {})\n",
+                    help_source_label(&l.from, &l.help_refs, monorepo_root),
+                    l.link,
+                    l.suggestion
+                ));
+            }
+        }
+    }
+}
+
 fn format_broken_images_section(
     output: &mut String,
     title: &str,
@@ -617,13 +690,24 @@ fn find_vscode_windows() -> Option<std::path::PathBuf> {
     // Check common VS Code installation locations on Windows
     let candidates: Vec<PathBuf> = vec![
         // User install (most common for fresh installs)
-        dirs::data_local_dir()
-            .map(|d| d.join("Programs").join("Microsoft VS Code").join("bin").join("code.cmd")),
-        dirs::data_local_dir()
-            .map(|d| d.join("Programs").join("Microsoft VS Code").join("Code.exe")),
+        dirs::data_local_dir().map(|d| {
+            d.join("Programs")
+                .join("Microsoft VS Code")
+                .join("bin")
+                .join("code.cmd")
+        }),
+        dirs::data_local_dir().map(|d| {
+            d.join("Programs")
+                .join("Microsoft VS Code")
+                .join("Code.exe")
+        }),
         // System-wide install
-        Some(PathBuf::from(r"C:\Program Files\Microsoft VS Code\bin\code.cmd")),
-        Some(PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe")),
+        Some(PathBuf::from(
+            r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
+        )),
+        Some(PathBuf::from(
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
+        )),
     ]
     .into_iter()
     .flatten()
@@ -639,9 +723,7 @@ fn open_in_editor(
     line_number: Option<usize>,
 ) -> Result<(), String> {
     let mkdocs_path = PathBuf::from(&mkdocs_yaml);
-    let base = mkdocs_path
-        .parent()
-        .ok_or("Invalid mkdocs.yml path")?;
+    let base = mkdocs_path.parent().ok_or("Invalid mkdocs.yml path")?;
     let full_path = base.join(&relative_path);
     let file_arg = match line_number {
         Some(n) => format!("{}:{}", full_path.display(), n),
@@ -649,9 +731,7 @@ fn open_in_editor(
     };
 
     // Try to open with 'code' command (VS Code CLI, works if in PATH)
-    let result = Command::new("code")
-        .arg(&file_arg)
-        .spawn();
+    let result = Command::new("code").arg(&file_arg).spawn();
 
     match result {
         Ok(_) => Ok(()),
@@ -665,9 +745,7 @@ fn open_in_editor(
                             .args(["/c", &vscode_path.to_string_lossy(), &file_arg])
                             .spawn()
                     } else {
-                        Command::new(&vscode_path)
-                            .arg(&file_arg)
-                            .spawn()
+                        Command::new(&vscode_path).arg(&file_arg).spawn()
                     };
                     match res {
                         Ok(_) => return Ok(()),
@@ -775,8 +853,7 @@ fn search_docs(options: SearchOptions) -> SearchOutput {
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| {
-            e.file_type().is_file()
-                && e.path().extension().and_then(|s| s.to_str()) == Some("md")
+            e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("md")
         })
     {
         if total_matches >= options.max_results {
@@ -897,13 +974,19 @@ fn run_audit(options: AuditOptions) -> AuditOutput {
 
     match audit_traced(&mkdocs_path, &help_urls_path, &TraceOptions { targets }) {
         Ok((result, trace)) => {
-            let (output, counts, items) = format_result(&result, &options, monorepo_root.as_deref());
+            let (output, counts, items) =
+                format_result(&result, &options, monorepo_root.as_deref());
             let trace = if trace.text.is_empty() {
                 String::new()
             } else {
                 format!(
                     "{}{}",
-                    trace_header(&mkdocs_path, &help_urls_path, &options.trace, git_info.as_ref()),
+                    trace_header(
+                        &mkdocs_path,
+                        &help_urls_path,
+                        &options.trace,
+                        git_info.as_ref()
+                    ),
                     trace.text
                 )
             };

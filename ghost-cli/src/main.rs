@@ -37,6 +37,12 @@ struct Cli {
     /// show links that reach a real page but name a #fragment it doesn't define
     broken_anchors: bool,
 
+    #[argh(switch, long = "non-md-links")]
+    /// show working links written without a .md suffix (bare or trailing-slash): MkDocs
+    /// neither rewrites nor validates them, and the server answers the bare form with a
+    /// redirect. Opt-in; not part of the default report set
+    non_md_links: bool,
+
     #[argh(switch, long = "missing-images")]
     /// show image references that point to non-existent files
     missing_images: bool,
@@ -188,6 +194,7 @@ fn main() -> ExitCode {
         && !cli.help_missing
         && !cli.broken_links
         && !cli.broken_anchors
+        && !cli.non_md_links
         && !cli.missing_images
         && !cli.orphan_images;
 
@@ -196,6 +203,7 @@ fn main() -> ExitCode {
     let show_help_missing = show_all || cli.help_missing;
     let show_broken_links = show_all || cli.broken_links;
     let show_broken_anchors = show_all || cli.broken_anchors;
+    let show_non_md_links = cli.non_md_links;
     let show_missing_images = show_all || cli.missing_images;
     let show_orphan_images = show_all || cli.orphan_images;
 
@@ -222,6 +230,11 @@ fn main() -> ExitCode {
         .broken_anchors
         .iter()
         .filter(|ba| !is_excluded(&ba.from))
+        .collect();
+    let non_md_links: Vec<_> = result
+        .non_md_links
+        .iter()
+        .filter(|l| !is_excluded(&l.from))
         .collect();
     let missing_images: Vec<_> = result
         .missing_images
@@ -282,6 +295,20 @@ fn main() -> ExitCode {
                 } else {
                     format!("{} -> {} (no #{})", source, ba.link, ba.fragment)
                 }
+            });
+        }
+    }
+
+    if show_non_md_links {
+        total_issues += non_md_links.len();
+        if !cli.quiet {
+            print_section("Non-.md links", &non_md_links, cli.summary, |l| {
+                format!(
+                    "{} -> {} (write {})",
+                    source_label(&l.from, &l.help_refs),
+                    l.link,
+                    l.suggestion
+                )
             });
         }
     }

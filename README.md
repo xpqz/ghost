@@ -123,6 +123,8 @@ By default, all report types are shown. Use these flags to show only specific re
 | `--ghost` | Show markdown files on disk not referenced by nav |
 | `--help-missing` | Show files referenced in help_urls.h that don't exist |
 | `--broken-links` | Show broken internal links in markdown files |
+| `--broken-anchors` | Show links that reach a real page but name a `#fragment` it does not define |
+| `--non-md-links` | Show working links written without `.md` (bare or trailing slash), which MkDocs neither rewrites nor validates and the server answers with a redirect. Opt-in: not part of the default report set |
 | `--missing-images` | Show image references that point to non-existent files |
 | `--orphan-images` | Show image files not referenced by any markdown or CSS |
 

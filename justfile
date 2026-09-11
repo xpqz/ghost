@@ -97,3 +97,8 @@ gui-dmg:
 # Open the built bundle location in Finder (macOS)
 gui-open-bundle:
     open "{{ CARGO_TARGET_DIR }}/release/bundle/macos/"
+
+# Build Ghost.app and install it into /Applications, where the Dock entry points
+gui-install: gui-build
+    rm -rf /Applications/Ghost.app
+    ditto "{{ CARGO_TARGET_DIR }}/release/bundle/macos/Ghost.app" /Applications/Ghost.app
